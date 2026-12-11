@@ -4,9 +4,10 @@ import os
 import time
 
 import pandas as pd
+import pytest
 
 from ashare_quant.config import load_settings
-from ashare_quant.data.exceptions import TushareRequestError
+from ashare_quant.data.exceptions import DataValidationError, TushareRequestError
 from ashare_quant.data.ingestion import DataIngestionService
 from ashare_quant.data.storage import ParquetDataStore
 
@@ -408,6 +409,54 @@ def test_gap_scan_detects_one_missing_trading_day_in_middle(tmp_path, monkeypatc
     report = service.scan_gaps(("daily",), "20240102", "20240106")[0]
 
     assert report.missing_dates == ("20240103",)
+
+
+@pytest.mark.parametrize("dataset,limit", [("margin", 4000), ("margin_detail", 6000)])
+def test_full_margin_response_does_not_commit_a_truncated_day(
+    dataset, limit, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("TUSHARE_TOKEN", "token")
+    store = ParquetDataStore(tmp_path)
+    write_gap_trade_cal(store)
+
+    class FullPage(MockClient):
+        def query(self, endpoint, **params):
+            if endpoint == dataset:
+                return pd.DataFrame({"trade_date": [params["trade_date"]] * limit})
+            return super().query(endpoint, **params)
+
+    service = DataIngestionService(load_settings("config/default.yaml"), store, FullPage())
+    with pytest.raises(DataValidationError, match="single-date row limit"):
+        service.init((dataset,), "20240102", "20240102")
+    assert not store.status(store_spec(dataset)).exists
+
+
+def test_margin_detail_gap_scan_does_not_load_full_rows(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("TUSHARE_TOKEN", "token")
+    store = ParquetDataStore(tmp_path)
+    write_gap_trade_cal(store)
+    store.write(store_spec("margin_detail"), daily_rows(["20240102", "20240104", "20240105"]))
+    original = store.read_dataset
+
+    def only_calendar(spec, *args):
+        assert spec.name == "trade_cal", "gap scan must not materialize security history"
+        return original(spec, *args)
+
+    monkeypatch.setattr(store, "read_dataset", only_calendar)
+    service = DataIngestionService(load_settings("config/default.yaml"), store=store)
+    report = service.scan_gaps(("margin_detail",), "20240103", "20240105")[0]
+    assert report.expected_dates == 3
+    assert report.missing_dates == ("20240103",)
+
+
+def test_read_only_gaps_empty_calendar_does_not_bootstrap(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("TUSHARE_TOKEN", "token")
+    store = ParquetDataStore(tmp_path)
+    service = DataIngestionService(load_settings("config/default.yaml"), store)
+    monkeypatch.setattr(service, "_get_client", lambda: pytest.fail("offline gaps used provider"))
+    report = service.scan_gaps(("margin_detail",), "20240102", "20240105")[0]
+    assert report.skipped and "trade_cal" in report.message
+    assert not list(tmp_path.iterdir())
 
 
 def test_gap_scan_detects_multiple_missing_trading_days(tmp_path, monkeypatch) -> None:

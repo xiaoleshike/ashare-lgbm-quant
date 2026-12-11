@@ -111,11 +111,29 @@ class ParquetDataStore:
         frame = pd.concat(frames, ignore_index=True)
         if spec.date_column is not None and spec.date_column in frame.columns:
             frame[spec.date_column] = frame[spec.date_column].astype(str)
+            # A provider YYYYMM is a period, not a date on the first day of the month.
+            if spec.date_column == "month":
+                start_date = start_date[:6] if start_date else None
+                end_date = end_date[:6] if end_date else None
             if start_date is not None:
                 frame = frame[frame[spec.date_column] >= start_date]
             if end_date is not None:
                 frame = frame[frame[spec.date_column] <= end_date]
         return frame.reset_index(drop=True)
+
+    def present_dates(self, spec: DatasetSpec, start_date: str, end_date: str) -> set[str]:
+        """Find observed dates without materializing a full history of security rows."""
+
+        column = spec.date_column
+        if column is None:
+            raise ValueError(f"{spec.name} has no date column")
+        files = self._dataset_files_for_range(spec, start_date, end_date)
+        scan = ParquetScan(files, spec, [column])
+        days: set[str] = set()
+        for frame in scan.frames():
+            if column in frame:
+                days.update(day for day in frame[column].unique() if start_date <= day <= end_date)
+        return days
 
     def status(self, spec: DatasetSpec) -> DatasetStatus:
         """Return row, partition, and date coverage summary."""
@@ -264,6 +282,19 @@ class ParquetDataStore:
             return merge_observations(frames)
         if path.exists():
             existing = pd.read_parquet(path)
+            if spec.name == "margin_secs":
+                # Missing keys on a replay might be removals OR a partial provider response.
+                previous = existing.loc[existing["trade_date"].isin(frame["trade_date"])]
+                key = list(spec.primary_key)
+                absent = pd.MultiIndex.from_frame(previous[key]).difference(
+                    pd.MultiIndex.from_frame(frame[key])
+                )
+                if len(absent):
+                    raise DataValidationError(
+                        f"{spec.name} refetch omits {len(absent)} prior membership keys "
+                        f"(sample={absent[:3].tolist()}); cannot distinguish a removal "
+                        "from incomplete coverage; partition unchanged"
+                    )
             merged = pd.concat([existing, frame], ignore_index=True)
         else:
             merged = frame.copy()

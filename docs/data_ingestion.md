@@ -221,20 +221,83 @@ fails closed on canonical collisions. It does not infer unknown aliases.
 `TUSHARE_TOKEN` is read only from the process environment by `load_settings()`.
 Do not place real tokens in YAML, `.env.example`, tests, or committed files.
 
+## Which Update Runs?
+
+| Entry point | Selection and end date | Repair, refresh and locking |
+| --- | --- | --- |
+| Standalone `data update` | Eight defaults: `stock_basic`, `trade_cal`, `daily`, `adj_factor`, `daily_basic`, `suspend_d`, `stk_limit`, `index_daily`. Without `--end-date`, uses the host's current date. | No gap repair unless requested. Existing snapshots follow the configured refresh policy. Neither standalone `data init` nor `data update` takes the production lock. |
+| Scheduled `pipeline production` | Same eight. Automatic invocation checks **today** against local `trade_cal` and the configured ready time; it can skip without updating. | Under the shared lock: update with gap repair, no forced snapshot refresh, validation and session-specific readiness gates. Continues into production workflows; not a maintenance shortcut. |
+| Scheduled `pipeline full-update` | **All registered datasets**, even absent optional ones. Ends at the last locally known completed open session (15:00 cutoff in production timezone). | Under the shared lock: repair supported gaps, force snapshot refresh, then validate all. No dataset allowlist on this command. |
+
+[Timer templates](../deploy/systemd) specify weekdays at 19:30 and Wed/Sun at 12:00,
+respectively (Asia/Shanghai); check installed timers and invocation records rather than
+assuming installation or success. A stale calendar can make production skip an open day
+or full-update target an old date. Neither job's exit code certifies all datasets are fresh.
+
+### Freshness by dataset
+
+Use a completed exchange session and a specific consumer as the target. `data status`
+inventories **all** registered datasets. Its maximum is the largest *stored value*
+of the dataset's date column, not a successful-through watermark or publication time.
+Interpret [configured raw readiness](../config/default.yaml) as follows:
+
+| Dataset | Check and interpretation |
+| --- | --- |
+| `trade_cal` | Verify the intended date and its open/closed flag locally first. A maximum date beyond the target does not prove the target row exists. |
+| `daily`, `adj_factor`, `daily_basic`, `stk_limit`, `index_daily` | Hard gate: partitions, rows and gap check **on the target session**. Daily row counts have floor/drift checks; indices also check required benchmark codes. Date presence alone cannot detect a partial stock cross-section. |
+| `suspend_d` | Rows **or** explicit empty-result marker on the target session; an unmarked empty is a readiness failure. An empty result is not evidence about a particular missing quote. |
+| `stock_basic` | Snapshot age is file mtime, not provider vintage. Raw freshness warns if missing or older than 14 days with the checked-in policy; default-dataset validation is a separate gate. |
+| `income`, `balancesheet`, `cashflow`, `fina_indicator` | Soft warning for missing data or maximum announcement date lagging by more than 550 calendar days. One recent filing says nothing about missing issuers or revisions. These are **not** in the daily update set. |
+| `namechange` | Event gate checks file existence only, not last announcement, completeness or current ST state. |
+| Other optional series | No implicit raw readiness gate. Compare against the endpoint's publication cadence, exchange scope, inception and revision policy; monthly releases and sparse events need not have daily rows. Missing/empty optional datasets can validate as `skipped_optional`. |
+
+### Operator workflow
+
+1. **Inspect before writing.** From the repository root, run
+   `.venv/bin/ashare-quant --config config/default.yaml data status`.
+   Record the config, storage root, HEAD, target session, affected datasets, date bounds,
+   row counts and prior update results. Check timer state and active jobs before planning
+   maintenance. Do not use a broad update to discover what is missing.
+2. **Diagnose locally.** Standalone `data gaps` is offline: it skips with a reason
+   if the local calendar is unavailable rather than downloading one. Verify that
+   local `trade_cal` covers the **entire** requested interval before relying on a
+   result. A partially present calendar can silently undercount expected sessions.
+   Repair/update are writer paths and can still bootstrap a calendar. Example:
+   `.venv/bin/ashare-quant --config config/default.yaml data gaps --dataset daily --start-date 20240102 --end-date 20240105`.
+   Inspect skipped reports as well as gaps. Use `data validate --dataset daily` for
+   structural checks (whole selected history, not date-bounded);
+   `pipeline readiness --as-of 20240105` also checks downstream Universe/features for that session.
+3. **Authorize the smallest write.** Prefer a separate writable staging root and
+   isolated config (including logs; disable background comparisons). Repeat
+   `--dataset` for an explicit selection. For an approved repair, use `data init`
+   with **both** bounds; `data update` takes no start bound, and `--repair-gaps`
+   scans from `data.default_start_date` even on a warm store. Calendar-dependent
+   downloads also select `trade_cal`; some per-code modes bootstrap their reference
+   snapshot if absent. Only use a standalone canonical writer in an administratively
+   exclusive maintenance window excluding **all** writers and snapshot captures.
+   Checking that `paths.runs/.production.lock` is free is not mutual exclusion.
+   Never remove or redirect that lock.
+4. **Reconcile before reuse.** Keep per-dataset skips/messages, validation warnings,
+   exact queried intervals, keys, expected versus observed sessions/entities and hashes
+   of the input/output partitions. Compare changes at the affected dates; a permission
+   skip, populated max date or zero exit is not a completion receipt. For governed
+   research use an immutable validated generation; stage corrections separately and
+   rebuild dependent artifacts under a new identity, not in the parent snapshot.
+
 ## Canonical Parquet Layout
 
-Raw datasets are stored under `paths.parquet_store`, defaulting to `data/parquet`.
-Reference snapshots use:
+Raw datasets are stored under `paths.parquet_store` (`data_on_sata/parquet` in
+`config/default.yaml`; `data --storage-root` overrides the raw root). Relative to that root:
 
 ```text
-data/parquet/stock_basic/snapshot=latest/data.parquet
+stock_basic/snapshot=latest/data.parquet
 ```
 
 Date-based datasets use month partitions:
 
 ```text
-data/parquet/daily/year=2024/month=01/data.parquet
-data/parquet/trade_cal/year=2024/month=01/data.parquet
+daily/year=2024/month=01/data.parquet
+trade_cal/year=2024/month=01/data.parquet
 ```
 
 `trade_cal` is the authoritative calendar. Daily equity endpoints are downloaded
@@ -243,14 +306,14 @@ index codes and date range.
 
 ## Idempotency and Resume
 
-Every write reads the existing partition, appends the newly downloaded rows,
-drops duplicates by the configured primary key, sorts by key, and atomically
-replaces the partition file. Re-running the same command for the same date range
-therefore produces stable data instead of duplicate rows. Trade-date datasets are
-written after each successful trading-day request, and date-range datasets are
-chunked by calendar year before writing. If a process stops mid-run, completed
-partitions remain valid and the next run resumes by merging or filling the
-remaining dates.
+Ordinary merges read the existing partition and keep the last incoming value for
+each primary key. They do not remove keys merely absent from a newer response.
+Each file replacement is atomic, not the whole job or a concurrent read/merge/write.
+Replaying an interval avoids duplicate keys, **not** changed values. Snapshot
+replacement and the observation-preserving `share_float` contract are exceptions.
+After interruption, some dates, pages or entities may already be stored. Replay
+the affected bounded interval explicitly: a later maximum from one entity can
+hide an unfinished earlier entity, and gap repair cannot detect same-key revisions.
 
 ## Validation
 
@@ -272,15 +335,17 @@ stock daily prices, adjustment factors, daily basic indicators, suspensions, pri
 limits, and selected index daily bars. This prevents an accidental `data init` from
 starting a very large multi-domain download.
 
-Additional configured datasets can be selected explicitly with repeated `--dataset`
-arguments, or all configured datasets can be requested with `--all-datasets`.
-Examples:
-
-```bash
-ashare-quant data init --dataset fund_basic --dataset fund_daily --start-date 20240101
-ashare-quant data init --dataset income --dataset balancesheet --start-date 20200101
-ashare-quant data init --all-datasets --start-date 20200101
-```
+**Cold-start hazard:** `--all-datasets` selects the registry, not datasets already on
+disk; it takes precedence over `--dataset`. On `update`, a missing maximum ordinarily
+starts at `data.default_start_date` (20100101 in the checked-in config). The scheduled
+full-update inherits this behavior for specs without a bounded-init guard. The three
+margin additions below are guarded; older expensive optional feeds are not.
+`--end-date` is a ceiling,
+not a lookback limit. `cyq_chips` can fan out across every historical code and date
+split; finance permission fallback fans out per code; `share_float` iterates calendar
+days and pages. Estimate requests, entitlement, disk, RAM and time to the next production
+lock acquisition **before** enabling full maintenance. Pilot one endpoint over a short
+interval in isolation; initialize older ranges deliberately, not via a timer surprise.
 
 Currently configured extended datasets include:
 
@@ -291,7 +356,8 @@ Currently configured extended datasets include:
   `fina_indicator`, `forecast`, `express`.
 - ST and connect references: `namechange`, `hs_const`.
 - Reference data: `pledge_stat`, `pledge_detail`, `share_float`, `repurchase`,
-  `stk_holdertrade`, `top_list`, `top_inst`, `margin`, `margin_detail`.
+  `stk_holdertrade`, `top_list`, `top_inst`, `margin`, `margin_detail`,
+  `margin_mkt_d`, `margin_mkt_m`, `margin_secs`.
 - Special datasets: `concept`, `concept_detail`, `moneyflow`, `moneyflow_hsgt`,
   `broker_recommend`, `cyq_chips`, `cyq_perf`, `stk_factor`.
 - Macro data: `cn_gdp`, `cn_cpi`, `cn_ppi`, `cn_m`.
@@ -304,6 +370,68 @@ The global request ceiling is configured by `data.rate_limit_per_minute`. Endpoi
 with stricter service-specific limits use `data.endpoint_rate_limits_per_minute`;
 `cyq_chips` is paced at 200 requests per minute independently of the global ceiling.
 
+### Margin source contracts
+
+The existing [margin](https://tushare.pro/document/2?doc_id=58) series is an
+exchange total; [margin_detail](https://tushare.pro/document/2?doc_id=59) is a
+security observation. For these one-open-day requests ingestion fails closed at
+or above 4,000 and 6,000 rows respectively, including during gap repair. A response
+exactly at the limit is possibly truncated; below the cap is not proof of exchange
+or security completeness. Tushare describes previous-session publication the following
+morning, with Friday Shenzhen/Beijing data updated on Monday morning. A row dated
+Friday is not a Friday-close signal. Even a previous-session join is only a lag
+assumption unless the release was actually available by the decision cutoff.
+
+The three additional endpoints have different grains. Check the deployed dataset
+registry before selecting them: registration adds an optional endpoint to
+`--all-datasets`, not to daily production, and is not evidence of backfilled history.
+
+| Public Tushare definition | What to preserve and what not to infer |
+| --- | --- |
+| [margin_mkt_d: daily market statistics](https://tushare.pro/document/2?doc_id=539) | CSI-disclosed market aggregate by `trade_date`, not a per-stock balance. Preserve field-specific units: amounts in hundreds of millions of yuan, percentages and raw ratios are not interchangeable. |
+| [margin_mkt_m: monthly market statistics](https://tushare.pro/document/2?doc_id=540) | Market aggregate keyed by reporting `month` (YYYYMM); not daily observations. Neither the first nor the last day of that month establishes its release time. Do not fill the reporting month with the final value. |
+| [margin_secs: pre-open eligible securities](https://tushare.pro/document/2?doc_id=326) | Dated list by exchange and security, including ETFs. Preserve SSE/SZSE/BSE, provider code and session. Eligibility is neither a transaction nor a nonzero balance. Never use today's list as a historical universe or infer ineligibility from a missing/partial exchange response. |
+
+The three specs require `init` with explicit start **and** end dates. If no local
+maximum exists, `update` reports a skip for that endpoint even under `--all-datasets`;
+do not count a skip as a seed. For a warm store, the two market aggregates replay from
+the month **preceding the maximum stored period** through the requested end, bounded
+by the configured start. The eligibility list re-requests five open sessions of
+overlap, by session and exchange. None of these three fetch modes has generic
+gap repair. An all-empty membership day is not a published empty list. If a
+nonempty membership replay omits prior keys for that date, the merge rejects it:
+investigate removal versus incomplete coverage rather than deleting missing members.
+
+For an explicitly authorized pilot, select one completed session in a completed
+month (example below). Use a fresh research Parquet root. The membership request
+also needs the exchange calendar. `--storage-root` changes Parquet only; use a
+separate config for isolated logs if needed. Inspect each result: a successful
+exit with `skipped_optional` is **not** evidence of permission or returned data.
+
+```bash
+.venv/bin/ashare-quant --config config/default.yaml \
+  data --storage-root .local/margin-pilot/raw init \
+  --dataset margin_mkt_d --dataset margin_mkt_m --dataset margin_secs \
+  --start-date 20261130 --end-date 20261130
+```
+
+For an offline retrospective coverage audit, use
+[`audit_margin_coverage.py`](../scripts/data_checks/audit_margin_coverage.py)
+with an explicit modeling Universe and manifest digest, frozen calendar, and
+local margin detail. The output separates same-session matches, previous-session
+matches and observed zeros by year and exchange. Neither join proves the initial
+publication vintage or time.
+
+For a PIT (point-in-time) claim, retain the endpoint and documentation locator,
+requested slice/fields, exchange, units, reporting period, publication time **when
+evidenced**, observation time/timezone and immutable source generation/hash for each
+vintage. Keep these times distinct: a retrospective download proves what was seen
+then, not what was known at the historical close. Preserve revised values separately
+from originals. Record entitlement failures, empty slices, row caps and coverage by
+exchange/date; do not coerce missing detail or membership into zero. Compare against
+frozen historical Universe keys with a left join, not just surviving matched rows.
+These are research provenance requirements, not metadata guaranteed by ordinary raw
+upserts. Without availability evidence label the comparison retrospective, not PIT.
 
 ### `cyq_chips` row-limit protection
 
@@ -314,15 +442,9 @@ trading dates until every accepted response contains fewer than 6000 rows. If a
 single trading day still reaches the limit, ingestion fails explicitly rather than
 storing data whose completeness cannot be guaranteed.
 
-Repair historical coverage idempotently with:
-
-```bash
-ashare-quant --config config/default.yaml data init \
-  --dataset cyq_chips --start-date 20180101
-```
-
-Existing rows are merged by `(ts_code, trade_date, price)`; the repair does not
-create duplicate canonical rows.
+For an authorized replay select only `cyq_chips` with explicit start and end dates.
+Even one session can require a request per code. Rows merge by
+`(ts_code, trade_date, price)`; a disappeared price bucket is not deleted.
 
 ## Request Granularity
 
@@ -360,8 +482,11 @@ create duplicate canonical rows.
 - If a VIP financial endpoint is unavailable, ingestion falls back to the ordinary
   per-stock endpoint and passes `start_date`/`end_date` to the server. The fallback
   is correct but materially slower.
-- Snapshot datasets without a date column are skipped during `data update` once a
-  local snapshot exists; refresh them explicitly with `data init --dataset ...`.
+- Existing snapshots follow `data.snapshot_refresh_policy`: `manual` (checked-in
+  default), `always`, or `ttl_days`. `update --dataset stock_basic --refresh-snapshots`
+  forces replacement on a nonempty validated response; a request error or wholly
+  empty refresh preserves the old file. This is not proof that every requested
+  subgroup was returned. `init` merges keys, not an equivalent snapshot replacement.
 
 To retry a bounded announcement interval after a `share_float` parameter error:
 
@@ -440,6 +565,23 @@ must still complete before that day's observations can be written.
 ## Data Quality Error Logs
 
 ### Bounded Local Status and Validation
+
+`data gaps` compares local open sessions with observed dates only for supported
+trade-date and configured-index modes. For generic non-index trade-date datasets
+(including `margin` and `margin_detail`), it prunes partitions, projects just the
+date column and reduces bounded `ParquetScan` batches to a set of dates. One row
+on a day satisfies date presence: no new per-exchange or per-security coverage
+check is implied. The existing index branch still reads the requested range into
+pandas and checks each configured code after inception. Neither branch proves
+that values are current; allowed empty markers can suppress retries.
+
+These bounds do not apply to ingestion as a whole. Merges load, concatenate,
+deduplicate, sort and rewrite the affected partition; one dense month can dominate
+peak RSS even for a one-day retry. Per-code fetches may buffer 100 frames,
+snapshot refresh assembles all pieces, and `share_float` buffers a day's pages.
+Budget disk for old and replacement files together, validation temp space and any
+staged copies. Start with one dataset and a short interval, measure peak RSS and
+free disk, then expand sequentially. Smaller request slices are not a RAM cap.
 
 `status` and incremental `max_date` use Parquet footer row counts and usable
 non-null string date statistics. Missing or insufficient statistics fall back
@@ -527,15 +669,20 @@ tradability flags instead of numeric limit prices.
 
 ## Rolling Revision Backfill
 
-Some Tushare endpoints publish late or revise rows after the first successful
-response for a trade date. Incremental updates therefore re-fetch the most recent
-five open trading days for revision-prone trade-date datasets and rely on
-primary-key idempotent Parquet writes to merge corrections without duplicates.
+For an existing series with a five-session revision policy, incremental update
+starts at the fifth open session counting back from the last open date at or
+before both the local maximum and the requested end (or the earliest available
+one). It fetches forward through the requested end. Ordinary dated series without
+a revision policy start the next calendar day; the ordinary monthly fetch mode
+starts next month. Neither rule revisits older corrections automatically.
 
-Current rolling-backfill datasets are `top_list`, `top_inst`, `margin`,
+Examples of five-session rolling-backfill datasets are `top_list`, `top_inst`, `margin`,
 `margin_detail`, `moneyflow`, `moneyflow_hsgt`, `cyq_chips`, `cyq_perf`, and
 `stk_factor`. This fixes cases where a date exists locally but Tushare later
-adds additional rows for that same date.
+adds additional rows for that same date inside the window. This does not recover
+withdrawals, older back-dated changes or a complete revision history. For a
+disputed date, compare frozen before/after sources and replay an explicitly
+bounded interval in isolation; do not treat `--repair-gaps` as revision detection.
 
 `top_list` uses `(ts_code, trade_date, reason)` as its canonical primary key
 because the same stock can appear on the same trade date for multiple
@@ -547,33 +694,32 @@ idempotent Parquet merge.
 `income`, `balancesheet`, `cashflow`, `fina_indicator`, `forecast`, and `express`
 are downloaded through their corresponding `*_vip` endpoints by report period.
 Pages contain at most `data.tushare_page_size` rows (default 6000) and are written
-immediately, so a stopped process can safely resume through idempotent merges.
+per nonempty filtered page. Replay interrupted slices; there is no durable
+report-period/page completion checkpoint.
 
 Financial incremental updates re-fetch announcements within
 `data.finance_revision_lookback_days` (default 550 days). Report periods are
 enumerated for an additional 550-day lookback because annual reports and later
 corrections can be announced well after the period end. This bounded revision
-window avoids scanning every stock's complete history on every daily update.
+window is anchored to the requested **end**, not to a stale local maximum. For
+a store last updated before that window, explicitly check and backfill the
+intervening announcement interval; ordinary update can jump over it.
 
 Income, balance-sheet, and cash-flow keys include `f_ann_date` and `update_flag`;
 forecast and express keys also include `update_flag`. Both original and updated
-versions therefore remain auditable. Exact duplicate source rows are collapsed.
+versions can coexist **when their keys differ**. A later value with the same key
+replaces the prior value; `fina_indicator` has no `update_flag` in its key.
 Downstream point-in-time joins must select the version available as of the research
 date and must not backfill later revisions into earlier dates.
 
 Stores created before `update_flag` became part of the financial primary keys may
-have retained only one version of older revised reports. The rolling update repairs
-the configured 550-day window. To reconstruct all historical versions, run one
-idempotent financial re-initialization during a maintenance window:
+have retained only one version of older revised reports. Re-querying a bounded
+announcement interval can recover only versions the provider still returns.
+Neither the rolling window nor a full re-download reconstructs overwritten
+same-key vintages or proves when a version was first observable.
 
-```bash
-ashare-quant data init \
-  --dataset income --dataset balancesheet --dataset cashflow \
-  --dataset fina_indicator --dataset forecast --dataset express \
-  --start-date 20100101
-```
-
-Use the read-only benchmark before changing request granularity:
+This optional benchmark makes **live provider requests**; it is not an offline
+preflight. Run only with explicit authorization:
 
 ```bash
 python scripts/experiments/tushare_batch_probe.py \

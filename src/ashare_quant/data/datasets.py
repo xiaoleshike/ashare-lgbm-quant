@@ -31,6 +31,9 @@ FetchMode = Literal[
     "month_end_trade_date",
     "finance_period_vip",
     "month",
+    "publication_month",
+    "publication_date_range",
+    "exchange_trade_date",
     "ths_members_snapshot",
 ]
 Partitioning = Literal["snapshot", "trade_month", "date_month"]
@@ -57,6 +60,7 @@ class DatasetSpec:
     response_row_limit: int | None = None
     optional: bool = False
     string_columns: tuple[str, ...] = ()
+    requires_bounded_init: bool = False
 
 
 DATASET_SPECS: dict[str, DatasetSpec] = {
@@ -453,6 +457,7 @@ DATASET_SPECS: dict[str, DatasetSpec] = {
         fetch_mode="trade_date",
         date_column="trade_date",
         uses_trade_calendar=True,
+        response_row_limit=4000,
         revision_lookback_open_days=5,
     ),
     "margin_detail": DatasetSpec(
@@ -465,7 +470,46 @@ DATASET_SPECS: dict[str, DatasetSpec] = {
         fetch_mode="trade_date",
         date_column="trade_date",
         uses_trade_calendar=True,
+        response_row_limit=6000,
         revision_lookback_open_days=5,
+    ),
+    "margin_mkt_d": DatasetSpec(
+        name="margin_mkt_d",
+        endpoint="margin_mkt_d",
+        kind="reference",
+        primary_key=("trade_date",),
+        required_columns=("trade_date", "total_balance"),
+        partitioning="trade_month",
+        fetch_mode="publication_date_range",
+        date_column="trade_date",
+        response_row_limit=4000,
+        requires_bounded_init=True,
+    ),
+    "margin_mkt_m": DatasetSpec(
+        name="margin_mkt_m",
+        endpoint="margin_mkt_m",
+        kind="reference",
+        primary_key=("month",),
+        required_columns=("month", "rzrqye"),
+        partitioning="date_month",
+        fetch_mode="publication_month",
+        date_column="month",
+        requires_bounded_init=True,
+    ),
+    "margin_secs": DatasetSpec(
+        name="margin_secs",
+        endpoint="margin_secs",
+        kind="reference",
+        primary_key=("trade_date", "exchange", "ts_code"),
+        required_columns=("trade_date", "exchange", "ts_code", "name"),
+        partitioning="trade_month",
+        fetch_mode="exchange_trade_date",
+        date_column="trade_date",
+        uses_trade_calendar=True,
+        revision_lookback_open_days=5,
+        response_row_limit=6000,
+        string_columns=("ts_code", "exchange", "name"),
+        requires_bounded_init=True,
     ),
     "concept": DatasetSpec(
         name="concept",

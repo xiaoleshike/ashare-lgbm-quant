@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from calendar import monthrange
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -24,6 +25,9 @@ from ashare_quant.data.tushare_client import TushareClient, TushareClientConfig
 
 LOGGER = logging.getLogger(__name__)
 MAX_ANNOUNCEMENT_PAGES = 100
+MARGIN_CODE_SUFFIX = {"SSE": ".SH", "SZSE": ".SZ", "BSE": ".BJ"}
+# BSE's margin business launch (not the exchange opening date): bse.cn/important_news/200015060.html
+BSE_MARGIN_START = "20230213"
 type DataFrame = pd.DataFrame
 
 
@@ -91,6 +95,19 @@ class DataIngestionService:
     ) -> list[DownloadResult]:
         """Run full historical initialization for selected datasets."""
 
+        if any(get_dataset_spec(name).requires_bounded_init for name in dataset_names):
+            if not start_date or not end_date:
+                raise DataValidationError(
+                    "margin publication init requires explicit start and end dates"
+                )
+            for day in (start_date, end_date):
+                try:
+                    if datetime.strptime(day, "%Y%m%d").strftime("%Y%m%d") != day:
+                        raise ValueError(day)
+                except ValueError as error:
+                    raise DataValidationError(f"invalid YYYYMMDD bound: {day}") from error
+            if start_date > end_date:
+                raise DataValidationError("start date exceeds end date")
         start = start_date or self._settings.data.default_start_date
         end = end_date or today_yyyymmdd()
         ordered_names = self._with_calendar_first(dataset_names)
@@ -108,8 +125,22 @@ class DataIngestionService:
         """Run incremental update from local coverage where possible."""
 
         end = end_date or today_yyyymmdd()
-        results: list[DownloadResult] = []
-        for name in self._with_calendar_first(dataset_names):
+        # Preflight before adding calendar dependencies; never implicitly seed these endpoints.
+        seed_maxima = {
+            name: self._store.max_date(spec)
+            for name in dataset_names
+            if (spec := get_dataset_spec(name)).requires_bounded_init
+        }
+        unseeded = {name for name, maximum in seed_maxima.items() if maximum is None}
+        results = [
+            DownloadResult(
+                name, skipped=True, message="requires init with explicit start and end dates"
+            )
+            for name in seed_maxima
+            if name in unseeded
+        ]
+        active = tuple(name for name in dataset_names if name not in unseeded)
+        for name in self._with_calendar_first(active):
             spec = get_dataset_spec(name)
             if repair_gaps:
                 results.extend(
@@ -131,7 +162,7 @@ class DataIngestionService:
                 )
                 continue
 
-            max_date = self._store.max_date(spec)
+            max_date = seed_maxima[name] if name in seed_maxima else self._store.max_date(spec)
             start = self._incremental_start_date(spec, max_date, end)
             if start > end:
                 results.append(
@@ -168,7 +199,7 @@ class DataIngestionService:
         results: list[DownloadResult] = []
         for name in dataset_names:
             spec = get_dataset_spec(name)
-            report = self._scan_dataset_gaps(spec, start, end)
+            report = self._scan_dataset_gaps(spec, start, end, bootstrap_calendar=True)
             if report.skipped:
                 results.append(DownloadResult(spec.name, skipped=True, message=report.message))
                 continue
@@ -199,6 +230,10 @@ class DataIngestionService:
             )
         if spec.fetch_mode == "month":
             return next_month_start_yyyymmdd(max_date)
+        if spec.fetch_mode in {"publication_date_range", "publication_month"}:
+            # Re-read the last observed month and its predecessor for delayed/revised releases.
+            prior_month = pd.Period(max_date[:6], freq="M") - 1
+            return max(self._settings.data.default_start_date, prior_month.strftime("%Y%m01"))
         if spec.revision_lookback_open_days <= 0:
             return next_yyyymmdd(max_date)
         lookback_dates = [
@@ -237,7 +272,9 @@ class DataIngestionService:
             LOGGER.warning("dataset skipped for permission error", extra={"dataset": spec.name})
             return DownloadResult(spec.name, skipped=True, message=str(error))
 
-    def _scan_dataset_gaps(self, spec: DatasetSpec, start_date: str, end_date: str) -> GapReport:
+    def _scan_dataset_gaps(
+        self, spec: DatasetSpec, start_date: str, end_date: str, *, bootstrap_calendar: bool = False
+    ) -> GapReport:
         if not self._supports_gap_detection(spec):
             return GapReport(
                 spec.name,
@@ -248,7 +285,7 @@ class DataIngestionService:
                 message="gap detection is not defined for this dataset fetch mode",
             )
 
-        open_dates = self._open_dates(start_date, end_date)
+        open_dates = self._open_dates(start_date, end_date, bootstrap=bootstrap_calendar)
         if not open_dates:
             return GapReport(
                 spec.name,
@@ -256,16 +293,14 @@ class DataIngestionService:
                 end_date,
                 expected_dates=0,
                 skipped=True,
-                message="no open trading dates found in trade_cal",
+                message="no local open sessions in range; verify trade_cal coverage",
             )
 
-        frame = self._store.read_dataset(spec, start_date, end_date)
         if spec.fetch_mode == "index_codes":
+            frame = self._store.read_dataset(spec, start_date, end_date)
             return self._scan_index_gaps(spec, frame, open_dates, start_date, end_date)
 
-        present_dates = set()
-        if not frame.empty and spec.date_column is not None and spec.date_column in frame.columns:
-            present_dates = set(frame[spec.date_column].dropna().astype(str).unique())
+        present_dates = self._store.present_dates(spec, start_date, end_date)
         missing = [
             date
             for date in open_dates
@@ -567,6 +602,37 @@ class DataIngestionService:
             for month in iter_months(start_date, end_date):
                 yield self._query(spec, month=month, **params)
             return
+        if spec.fetch_mode in {"publication_month", "publication_date_range"}:
+            for month in iter_months(start_date, end_date):
+                if spec.fetch_mode == "publication_month":
+                    yield self._bounded_publication(spec, month, month, month=month, **params)
+                else:
+                    first = max(start_date, month + "01")
+                    last = min(end_date, pd.Period(month, freq="M").end_time.strftime("%Y%m%d"))
+                    yield self._bounded_publication(
+                        spec, first, last, start_date=first, end_date=last, **params
+                    )
+            return
+        if spec.fetch_mode == "exchange_trade_date":
+            for day in self._open_dates(start_date, end_date):
+                # Do not advance local coverage past a failed exchange request on this day.
+                parts = {
+                    exchange: self._bounded_publication(
+                        spec, day, day, trade_date=day, exchange=exchange, **params
+                    )
+                    for exchange in MARGIN_CODE_SUFFIX
+                    if exchange != "BSE" or day >= BSE_MARGIN_START
+                }
+                missing = [exchange for exchange, frame in parts.items() if frame.empty]
+                if len(missing) == len(parts):
+                    LOGGER.warning("no margin membership published for %s; no change", day)
+                    continue
+                if missing:
+                    raise DataValidationError(
+                        f"{spec.name} incomplete exchanges on {day}: missing={missing}"
+                    )
+                yield pd.concat(parts.values(), ignore_index=True)
+            return
         if spec.fetch_mode == "ths_members_snapshot":
             concept_codes = self._concept_codes(start_date, end_date)
             for ts_code in concept_codes:
@@ -625,6 +691,55 @@ class DataIngestionService:
                 yield self._query(spec, hs_type=hs_type, **params)
             return
         raise ValueError(f"Unsupported fetch mode: {spec.fetch_mode}")
+
+    def _bounded_publication(
+        self, spec: DatasetSpec, first: str, last: str, **params: object
+    ) -> DataFrame:
+        """Validate an entire provider slice before allowing any rows into storage."""
+
+        try:
+            frame = self._query(spec, **params)
+        except TushareNoDataError:
+            return pd.DataFrame()
+        if not len(frame):
+            return frame
+        if spec.response_row_limit is not None and len(frame) >= spec.response_row_limit:
+            raise DataValidationError(
+                f"{spec.name} reached row limit={spec.response_row_limit} for {params}; "
+                "completeness cannot be guaranteed"
+            )
+        missing = set(spec.required_columns).difference(frame.columns)
+        if missing:
+            raise DataValidationError(f"{spec.name} is missing required columns: {sorted(missing)}")
+        assert spec.date_column is not None
+        dates = frame[spec.date_column].astype("string")
+        monthly = spec.date_column == "month"
+        valid_dates = (
+            dates.str.fullmatch(r"[0-9]{6}" if monthly else r"[0-9]{8}", na=False)
+            & dates.between(first, last)
+            & pd.to_datetime(dates, format="%Y%m" if monthly else "%Y%m%d", errors="coerce").notna()
+        )
+        if not valid_dates.all():
+            raise DataValidationError(
+                f"{spec.name} returned invalid or out-of-range dates for {params}"
+            )
+        if "exchange" in params:
+            exchange = str(params["exchange"])
+            if not frame["exchange"].astype("string").eq(exchange).fillna(False).all():
+                raise DataValidationError(
+                    f"{spec.name} returned an unexpected exchange for {params}"
+                )
+            codes = frame["ts_code"].astype("string")
+            if not (
+                codes.str.fullmatch(r"[0-9]{6}\.[A-Z]{2}", na=False)
+                & codes.str.endswith(MARGIN_CODE_SUFFIX[exchange], na=False)
+            ).all():
+                raise DataValidationError(
+                    f"{spec.name} returned an invalid or mismatched security code for {params}"
+                )
+        if frame[list(spec.primary_key)].astype("string").duplicated().any():
+            raise DataValidationError(f"{spec.name} returned duplicate keys for {params}")
+        return frame
 
     def _fetch_announcement_day(
         self, spec: DatasetSpec, ann_date: str, params: dict[str, object]
@@ -761,7 +876,17 @@ class DataIngestionService:
         )
 
     def _query(self, spec: DatasetSpec, **params: object) -> DataFrame:
-        return self._get_client().query(spec.endpoint, **params)
+        frame = self._get_client().query(spec.endpoint, **params)
+        if (
+            spec.fetch_mode == "trade_date"
+            and spec.response_row_limit is not None
+            and len(frame) >= spec.response_row_limit
+        ):
+            raise DataValidationError(
+                f"{spec.name} reached single-date row limit={spec.response_row_limit} "
+                f"for {params}; completeness cannot be guaranteed"
+            )
+        return frame
 
     @staticmethod
     def _filter_by_date(
@@ -813,10 +938,12 @@ class DataIngestionService:
             return ()
         return tuple(stock_basic["ts_code"].dropna().astype(str).sort_values().unique())
 
-    def _open_dates(self, start_date: str, end_date: str) -> tuple[str, ...]:
+    def _open_dates(
+        self, start_date: str, end_date: str, *, bootstrap: bool = True
+    ) -> tuple[str, ...]:
         calendar_spec = get_dataset_spec("trade_cal")
         calendar = self._store.read_dataset(calendar_spec)
-        if calendar.empty:
+        if calendar.empty and bootstrap:
             for frame in self._iter_fetch_frames(calendar_spec, start_date, end_date):
                 self._store.write(calendar_spec, frame)
             calendar = self._store.read_dataset(calendar_spec)
@@ -933,9 +1060,11 @@ def iter_year_chunks(
     end = datetime.strptime(end_date, "%Y%m%d")
     current = start
     while current <= end:
-        chunk_end = min(
-            current.replace(year=current.year + years_per_chunk) - timedelta(days=1), end
+        year = current.year + years_per_chunk
+        anniversary = current.replace(
+            year=year, day=min(current.day, monthrange(year, current.month)[1])
         )
+        chunk_end = min(anniversary - timedelta(days=1), end)
         yield current.strftime("%Y%m%d"), chunk_end.strftime("%Y%m%d")
         current = chunk_end + timedelta(days=1)
 
