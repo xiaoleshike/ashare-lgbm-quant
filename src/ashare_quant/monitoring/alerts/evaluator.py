@@ -155,6 +155,12 @@ def _health_metric(health: dict[str, Any], metric_name: str) -> float | None:
         "maximum_missing_ratio_drift",
     }:
         reference = health.get("drift_reference")
+        if isinstance(reference, dict) and reference.get("status") in {
+            "STALE",
+            "WARMUP",
+            "UNAVAILABLE",
+        }:
+            return None
         metrics = reference.get("metrics") if isinstance(reference, dict) else None
         return _float_or_none(metrics.get(metric_name)) if isinstance(metrics, dict) else None
     return _float_or_none(health.get(metric_name))

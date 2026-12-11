@@ -43,6 +43,21 @@ LEGACY_OBSERVATION_COLUMNS: tuple[str, ...] = tuple(
 )
 
 
+def source_content_hash(frame: DataFrame) -> str:
+    """Hash source values independently of pandas nullable dtype representation."""
+    normalized = frame.astype(object).where(frame.notna(), None)
+    # Nullable integer columns may return from Parquet as floats. Canonicalize
+    # integral numbers without rounding nonintegral financial values.
+    records = [
+        {
+            key: int(value) if isinstance(value, float) and value.is_integer() else value
+            for key, value in row.items()
+        }
+        for row in normalized.to_dict("records")
+    ]
+    return canonical_payload_hash(records)
+
+
 def logical_observation_hash(frame: DataFrame) -> str:
     """Hash canonical observation rows in unique-key order."""
 
@@ -79,12 +94,52 @@ def read_observation_artifact(output_dir: Path) -> tuple[DataFrame, dict[str, An
     if not isinstance(manifest, dict):
         raise DataValidationError("performance observation manifest must be an object")
     if (
-        manifest.get("schema_version") != 1
+        manifest.get("schema_version") not in {1, 2}
         or manifest.get("artifact_name") != "performance_observation"
     ):
         raise DataValidationError("invalid performance observation artifact identity")
     if file_sha256(parquet_path) != manifest.get("parquet_file_sha256"):
         raise DataValidationError("performance observation Parquet hash mismatch")
+    if manifest.get("schema_version") == 2:
+        frozen = manifest.get("source_file_hashes")
+        if not isinstance(frozen, dict) or "labels" not in frozen:
+            raise DataValidationError("observation frozen sources missing")
+        generation = manifest.get("label_generation", {})
+        input_hashes = generation.get("input_hashes", {})
+        expected = (
+            {"labels"}
+            if manifest.get("row_count") == 0
+            else {
+                "labels",
+                "trade_cal",
+                "daily",
+                "adj_factor",
+                "stk_limit",
+                "index_daily",
+                "universe",
+            }
+        )
+        if set(frozen) != expected or set(input_hashes) != expected:
+            raise DataValidationError("observation frozen source inventory mismatch")
+        for name, digest in frozen.items():
+            if name not in {
+                "trade_cal",
+                "daily",
+                "adj_factor",
+                "stk_limit",
+                "index_daily",
+                "universe",
+                "labels",
+            }:
+                raise DataValidationError("invalid frozen source name")
+            source = output_dir / "sources" / f"{name}.parquet"
+            if not source.is_file() or file_sha256(source) != digest:
+                raise DataValidationError("observation frozen source hash mismatch")
+            logical = source_content_hash(pd.read_parquet(source))
+            if logical != input_hashes[name]:
+                raise DataValidationError("observation frozen source logical hash mismatch")
+        if file_sha256(metrics_path) != manifest.get("metrics_file_sha256"):
+            raise DataValidationError("observation metrics hash mismatch")
     raw = pd.read_parquet(parquet_path)
     legacy = not set(LINEAGE_COLUMNS[:-2]).issubset(raw.columns)
     pre_qualification = not set(LINEAGE_COLUMNS[-2:]).issubset(raw.columns)
@@ -104,6 +159,41 @@ def read_observation_artifact(output_dir: Path) -> tuple[DataFrame, dict[str, An
         raise DataValidationError("performance observation logical hash mismatch")
     frame = normalize_observation_lineage(raw)
     _validate_frame(frame)
+    if manifest.get("schema_version") == 2:
+        coverage = manifest.get("coverage", {})
+        if (
+            manifest.get("row_count") != len(frame)
+            or coverage.get("new_mature_rows") != len(frame)
+            or coverage.get("available_rows") != int(frame.label_status.eq("available").sum())
+            or coverage.get("total_mature_rows")
+            != (
+                coverage.get("previously_observed_rows", -1)
+                + len(frame)
+                + coverage.get("backlog_rows", -1)
+            )
+        ):
+            raise DataValidationError("observation coverage reconciliation failed")
+        base_identity = {
+            key: manifest.get(key)
+            for key in (
+                "observation_as_of",
+                "shadow_prediction_hashes",
+                "history_observation_hashes",
+                "calendar_hash",
+                "label_hash",
+                "label_manifest_identity",
+                "config_hash",
+            )
+        }
+        expected_identity = canonical_payload_hash(
+            [
+                canonical_payload_hash(base_identity),
+                manifest["label_generation"],
+                coverage,
+            ]
+        )
+        if manifest.get("source_identity_hash") != expected_identity:
+            raise DataValidationError("observation source identity mismatch")
     return frame, manifest
 
 
@@ -142,6 +232,7 @@ def publish_observation_artifact(
     observations: DataFrame,
     metrics: dict[str, Any],
     manifest: dict[str, Any],
+    source_frames: dict[str, DataFrame] | None = None,
 ) -> dict[str, Any]:
     """Atomically publish Parquet and metrics, writing manifest last in staging."""
 
@@ -167,13 +258,32 @@ def publish_observation_artifact(
             raise DataValidationError(
                 f"staged performance observations failed reread: {error}"
             ) from error
+        source_hashes: dict[str, str] = {}
+        if source_frames is not None:
+            (staging / "sources").mkdir()
+            for name, frame in source_frames.items():
+                path = staging / "sources" / f"{name}.parquet"
+                frame.to_parquet(path, index=False)
+                reread_source = pd.read_parquet(path)
+                pd.testing.assert_frame_equal(
+                    frame.reset_index(drop=True)
+                    .astype(object)
+                    .where(frame.reset_index(drop=True).notna(), None),
+                    reread_source.astype(object).where(reread_source.notna(), None),
+                    check_dtype=False,
+                )
+                source_hashes[name] = file_sha256(path)
         atomic_write_json(staging / "metrics.json", metrics)
         completed_manifest = {
             **manifest,
             "parquet_file_sha256": file_sha256(parquet_path),
             "metrics_file_sha256": file_sha256(staging / "metrics.json"),
         }
+        if source_frames is not None:
+            completed_manifest["source_file_hashes"] = source_hashes
         atomic_write_json(staging / "manifest.json", completed_manifest)
+        if read_observation_artifact(staging) is None:
+            raise DataValidationError("staged observation incomplete")
         if output_dir.exists():
             raise DataValidationError(
                 f"performance observation output already exists: {output_dir}"

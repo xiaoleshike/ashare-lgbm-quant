@@ -31,6 +31,7 @@ def load_shadow_sources(
     reports_root: Path,
     runs_root: Path,
     observation_as_of: str,
+    signal_cutoff: str | None = None,
 ) -> tuple[DataFrame, list[dict[str, Any]], dict[str, str]]:
     """Load only complete prospective shadow bundles through the cutoff."""
 
@@ -42,7 +43,9 @@ def load_shadow_sources(
         return pd.DataFrame(), manifests, source_hashes
     for directory in sorted(path for path in root.iterdir() if path.is_dir()):
         signal_date = directory.name
-        if signal_date > observation_as_of:
+        if signal_date > observation_as_of or (
+            signal_cutoff is not None and signal_date > signal_cutoff
+        ):
             continue
         normalized = directory.as_posix()
         if any(value in normalized for value in PROHIBITED_SOURCES):

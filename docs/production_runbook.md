@@ -108,7 +108,15 @@ manifest.
 See [model_lifecycle.md](model_lifecycle.md), [incident_response.md](incident_response.md), and
 [recovery_manual.md](recovery_manual.md) for governed transitions and recovery.
 
-## Historical Shadow Publication Lineage
+## Mature observation stage and current drift
+
+The production CLI now injects `performance_observation` between shadow prediction
+and monitoring, under the existing outer production writer lock. The stage reads
+only successfully published historical shadow bundles whose signals can have
+matured by the observation cutoff. Today's uncommitted shadow bundle is excluded.
+It never trains, promotes, changes a feature set, or writes canonical labels.
+
+### Historical Shadow Publication Lineage
 
 A frozen shadow bundle retains its recorded `production_run_id` when a later
 production rerun replaces the date-level `production_summary.json`. If the IDs
@@ -144,3 +152,36 @@ source or silently omit that sidecar. The current-ID sidecar path is unchanged.
 The resolver is read-only. It does not rewrite summaries, run records, shadow
 bundles or historical observations, and it does not authorize shadow regeneration
 or a new production/observation run.
+
+Automatic observation uses contract v2. Each immutable dated observation contains
+`sources/` with the exact bounded calendar, prices, adjustment factors, limits,
+Universe and derived labels consumed by that batch. Existing v1 batches remain
+readable and cannot be upgraded in place. Source bytes and logical hashes are
+validated on read. Pending mature prediction keys are independent of outcomes;
+missing returns retain their unavailable reasons. Missing source datasets or
+missing signal-Universe rows block publication rather than drop prediction keys.
+
+At most eight pending signal dates are processed per invocation in chronological
+order. The coverage record reconciles total mature keys, previously observed keys,
+new rows and remaining backlog. A failed observation stage blocks that invocation's
+monitoring and retraining evaluation. Backlog permits coverage monitoring but blocks
+retraining evaluation until catch-up completes. Empty performance tables explicitly
+report `INSUFFICIENT_OBSERVATIONS`; they are not evidence of model health.
+The standalone legacy `monitor observe` command continues to consume existing
+labels; automatic label generation is wired through the locked production path.
+
+Current production drift freezes a model/feature-specific deployment reference in
+`reports/current_drift/references/` and immutable daily measurement samples in
+`reports/current_drift/measurements/`. This baseline is the first measured deployment
+session, not the original training distribution. Its first comparison is `WARMUP`;
+subsequent daily PSI/KS use that frozen reference and the registered feature list.
+The feature samples cover the frozen prediction keys, without label access.
+Historical diagnostics remain historical: stale references do not produce current
+threshold measurements. Missing/invalid measurement inputs fail the monitoring
+stage instead of falling back to an old PSI value.
+
+These changes take effect on a subsequent authorized production invocation. Source
+implementation and fixture acceptance do not certify old Paper accounts, rewrite
+historical features, backfill all observations, or authorize model selection using
+prospective observations. Any historical repair must retain its parent artifacts
+and use separately identified derived outputs.

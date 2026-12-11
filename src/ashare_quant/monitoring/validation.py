@@ -20,6 +20,7 @@ def validate_monitoring_sources(
     as_of: str,
     reports_root: Path,
     config_path: Path,
+    include_historical_drift: bool = True,
 ) -> tuple[MonitoringSources, DataFrame, DataFrame]:
     """Load and bind production artifacts without touching labels or model code."""
 
@@ -86,10 +87,10 @@ def validate_monitoring_sources(
         "candidates": _file_hash(candidates_path),
         "candidate_manifest": _file_hash(candidate_manifest_path),
     }
-    drift_reference = find_existing_drift_reference(
-        reports_root=reports_root,
-        model_id=model_id,
-        as_of=as_of,
+    drift_reference = (
+        find_existing_drift_reference(reports_root=reports_root, model_id=model_id, as_of=as_of)
+        if include_historical_drift
+        else None
     )
     if drift_reference is not None:
         source_hashes["drift_manifest"] = str(drift_reference["manifest_hash"])
@@ -144,6 +145,8 @@ def find_existing_drift_reference(
         "manifest_path": str(path),
         "manifest_hash": _file_hash(path),
         "requested_end_date": end_date,
+        "measurement_end_date": end_date,
+        "status": "CURRENT" if end_date == as_of else "STALE",
         "summary_path": str(path.parent / "summary.json"),
         "feature_hash": manifest.get("feature_hash"),
         "metrics": metrics,

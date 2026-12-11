@@ -3375,7 +3375,16 @@ def run_pipeline_command(args: argparse.Namespace) -> int:
                 processed_root=settings.paths.processed_data,
                 reports_root=reports_root,
             ),
+            performance_observation=PerformanceObservationService(
+                raw_root=settings.paths.parquet_store,
+                processed_root=settings.paths.processed_data,
+                reports_root=reports_root,
+                config_path=config_path,
+                runs_root=runs_root,
+                label_settings=settings,
+            ),
             monitoring=MonitoringService(
+                current_drift=True,
                 settings=settings,
                 config_path=config_path,
                 reports_root=reports_root,

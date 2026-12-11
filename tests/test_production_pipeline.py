@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from ashare_quant.cli import main
+from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.governance.snapshot import GovernanceSnapshotResult
 from ashare_quant.models.inference import InferenceResult
 from ashare_quant.models.production_observation import ProductionObservationResult
@@ -715,3 +716,38 @@ def load_json(path: Path) -> dict[str, object]:
     value = json.loads(path.read_text(encoding="utf-8"))
     assert isinstance(value, dict)
     return value
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_mature_observation_runs_before_monitoring_under_outer_lock(tmp_path, fail):
+    from ashare_quant.monitoring.performance_observation.schemas import PerformanceObservationResult
+
+    pipeline, _ = make_pipeline(tmp_path)
+    order = []
+
+    class Observe:
+        def run(self, as_of):
+            assert pipeline.lock_path.exists()
+            order.append("observe")
+            if fail:
+                raise DataValidationError("fixture missing label source")
+            directory = tmp_path / "observations" / as_of
+            directory.mkdir(parents=True)
+            (directory / "manifest.json").write_text(json.dumps({"coverage": {"backlog_rows": 2}}))
+            return PerformanceObservationResult(as_of, 2, 1, directory, directory / "manifest.json")
+
+    class Monitor(FakeMonitoringService):
+        def run(self, as_of):
+            order.append("monitor")
+            return super().run(as_of)
+
+    pipeline.performance_observation = Observe()
+    pipeline.monitoring = Monitor(tmp_path / "reports")
+    result = pipeline.run("20240105")
+    stages = load_json(result.run.manifest_path)["stages"]
+    names = [stage["name"] for stage in stages]
+    assert names.index("performance_observation") < names.index("monitoring")
+    assert order == (["observe"] if fail else ["observe", "monitor"])
+    if fail:
+        closed = load_json(tmp_path / "reports/20240105/closed_loop_manifest.json")
+        assert next(s for s in closed["stages"] if s["name"] == "monitoring")["status"] == "warning"

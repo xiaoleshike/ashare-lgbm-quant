@@ -485,3 +485,15 @@ def test_historical_sidecar_provenance_is_independent(tmp_path, mutation):
     _pin(original, sidecar)
     with pytest.raises(DataValidationError, match="mismatch"):
         _load(reports, runs)
+
+
+def test_signal_cutoff_still_excludes_uncommitted_future_source(tmp_path):
+    reports, runs, _, _, _ = _fixture(tmp_path)
+    (reports / "shadow_predictions/20240108").mkdir()
+    rows, _, _ = load_shadow_sources(
+        reports_root=reports,
+        runs_root=runs,
+        observation_as_of="20240109",
+        signal_cutoff=SIGNAL_DATE,
+    )
+    assert len(rows) == 12

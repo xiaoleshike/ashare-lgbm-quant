@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from ashare_quant.monitoring.alerts.storage import (
     replace_targets_atomically,
     write_alert_build,
 )
+from ashare_quant.monitoring.current_drift import build_current_drift
 from ashare_quant.monitoring.health import build_health_metrics
 from ashare_quant.monitoring.performance.schemas import PerformanceBuild
 from ashare_quant.monitoring.performance.service import (
@@ -44,7 +46,9 @@ class MonitoringService:
         paper_root: Path | None = None,
         performance_service: PerformanceMonitoringService | None = None,
         alert_service: AlertService | None = None,
+        current_drift: bool = False,
     ) -> None:
+        self.current_drift = current_drift
         self.settings = settings
         self.config_path = config_path
         self.reports_root = reports_root or settings.paths.reports
@@ -66,7 +70,19 @@ class MonitoringService:
             as_of=as_of,
             reports_root=self.reports_root,
             config_path=self.config_path,
+            include_historical_drift=not self.current_drift,
         )
+        if self.current_drift:
+            drift = build_current_drift(self.settings, sources, predictions, self.reports_root)
+            sources = replace(
+                sources,
+                drift_reference=drift,
+                source_hashes={
+                    **{k: v for k, v in sources.source_hashes.items() if not k.startswith("drift")},
+                    "current_drift_manifest": drift["manifest_hash"],
+                    **{f"current_drift:{k}": v for k, v in drift["metric_artifact_hashes"].items()},
+                },
+            )
         health = build_health_metrics(sources, predictions)
         performance = self.performance_service.build(as_of)
         portfolio_ids = tuple(

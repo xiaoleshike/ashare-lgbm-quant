@@ -73,7 +73,14 @@ class RetrainingTriggerService:
                         stored.output_dir / "manifest.json",
                     )
                 )
-        return RetrainingEvaluationResult(as_of, tuple(decisions), tuple(paths))
+        return RetrainingEvaluationResult(
+            as_of,
+            tuple(decisions),
+            tuple(paths),
+            warnings=("INSUFFICIENT_OBSERVATIONS: no monitored model/horizon metrics",)
+            if not decisions
+            else (),
+        )
 
     def create_request(self, *, model_id: str, as_of: str) -> RetrainingEvaluationResult:
         """Create one manual request using the same immutable evidence and maturity gates."""

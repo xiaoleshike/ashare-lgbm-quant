@@ -507,3 +507,102 @@ def _json(path: Path) -> dict[str, Any]:
     value = json.loads(path.read_text(encoding="utf-8"))
     assert isinstance(value, dict)
     return value
+
+
+def automatic_observation_fixture(tmp_path, monkeypatch):
+    from tests.test_labels import label_fixture_inputs
+
+    from ashare_quant.config.settings import AppSettings
+
+    service, sessions, shadow = observation_fixture(tmp_path, monkeypatch)
+    for name, frame in label_fixture_inputs().items():
+        if name == "trade_cal":
+            continue
+        root = (
+            tmp_path / "processed/universe_daily" if name == "universe" else tmp_path / "raw" / name
+        )
+        path = root / "year=2024/month=01/data.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_parquet(path, index=False)
+    service.label_settings = AppSettings()
+    return service, sessions, shadow
+
+
+def test_automatic_observation_freezes_cutoff_inputs_and_advances_without_rewrites(
+    tmp_path, monkeypatch
+):
+    service, sessions, _ = automatic_observation_fixture(tmp_path, monkeypatch)
+    canonical = tmp_path / "processed/labels_forward/year=2024/month=01/data.parquet"
+    original = canonical.read_bytes()
+    result = service.run(sessions[6])
+    assert result.observation_rows == 6
+    assert service.run(sessions[6]).idempotent
+    manifest = json.loads(result.manifest_path.read_text())
+    assert manifest["schema_version"] == 2
+    daily = pd.read_parquet(result.output_dir / "sources/daily.parquet")
+    assert daily.trade_date.max() <= sessions[6]
+    later = service.run(sessions[7])
+    assert later.observation_rows == 0
+    assert canonical.read_bytes() == original
+    artifact = read_observation_artifact(result.output_dir)
+    assert artifact is not None and len(artifact[0]) == 6
+    daily.loc[0, "open"] += 1
+    daily.to_parquet(result.output_dir / "sources/daily.parquet", index=False)
+    with pytest.raises(DataValidationError, match="source hash"):
+        service.run(sessions[6])
+
+
+def test_automatic_missing_exit_preserves_frozen_prediction_keys(tmp_path, monkeypatch):
+    service, sessions, _ = automatic_observation_fixture(tmp_path, monkeypatch)
+    path = tmp_path / "raw/daily/year=2024/month=01/data.parquet"
+    prices = pd.read_parquet(path)
+    prices.loc[~((prices.trade_date == sessions[6]) & (prices.ts_code == "000001.SZ"))].to_parquet(
+        path, index=False
+    )
+    result = service.run(sessions[6])
+    rows = pd.read_parquet(result.output_dir / "observation.parquet")
+    assert len(rows) == 6
+    missing = rows.loc[rows.ts_code == "000001.SZ"]
+    assert len(missing) == 3
+    assert missing.future_excess_ret.isna().all()
+    assert missing.label_status.eq("missing_exit_price").all()
+
+
+def test_automatic_missing_source_blocks_publication(tmp_path, monkeypatch):
+    service, sessions, _ = automatic_observation_fixture(tmp_path, monkeypatch)
+    path = tmp_path / "raw/adj_factor/year=2024/month=01/data.parquet"
+    path.rename(path.with_suffix(".unavailable"))
+    with pytest.raises(DataValidationError, match="input missing"):
+        service.run(sessions[6])
+    assert not (tmp_path / "reports/performance_observation" / sessions[6]).exists()
+
+
+def test_automatic_observation_catchup_keeps_exact_backlog_denominator(tmp_path, monkeypatch):
+    service, sessions, shadow = automatic_observation_fixture(tmp_path, monkeypatch)
+    module = "ashare_quant.monitoring.performance_observation.service.load_shadow_sources"
+    original = __import__(
+        "ashare_quant.monitoring.performance_observation.service", fromlist=["load_shadow_sources"]
+    ).load_shadow_sources
+    _, manifests, hashes = original()
+    second = shadow.copy()
+    second["trade_date"] = sessions[1]
+    both = pd.concat([shadow, second], ignore_index=True)
+    monkeypatch.setattr(module, lambda **kwargs: (both.copy(), manifests, hashes))
+    service.batch_signal_dates = 1
+    first = service.run(sessions[7])
+    daily = pd.read_parquet(first.output_dir / "sources/daily.parquet")
+    assert daily.trade_date.max() == sessions[6]
+    coverage = json.loads(first.manifest_path.read_text())["coverage"]
+    assert coverage == {
+        "total_mature_rows": 12,
+        "previously_observed_rows": 0,
+        "new_mature_rows": 6,
+        "backlog_rows": 6,
+        "available_rows": 6,
+        "reason_counts": {"available": 6},
+    }
+    second_result = service.run(sessions[8])
+    later = json.loads(second_result.manifest_path.read_text())["coverage"]
+    assert later["backlog_rows"] == 0
+    assert later["previously_observed_rows"] == 6
+    assert later["new_mature_rows"] == 6

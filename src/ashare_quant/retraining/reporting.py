@@ -16,4 +16,5 @@ def render_evaluation(result: RetrainingEvaluationResult) -> str:
             f"sessions={item.observation_sessions}/{item.required_sessions} "
             f"request_id={item.request_id}"
         )
+    lines.extend(result.warnings)
     return "\n".join(lines)

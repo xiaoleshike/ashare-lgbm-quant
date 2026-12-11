@@ -9,11 +9,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.datasets import get_dataset_spec
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.storage import ParquetDataStore
 from ashare_quant.labels.storage import LabelStore
 from ashare_quant.models.shadow.storage import canonical_payload_hash
+from ashare_quant.monitoring.performance_observation.label_inputs import build_mature_labels
 from ashare_quant.monitoring.performance_observation.maturity import (
     maturity_dates,
     open_sessions,
@@ -34,6 +36,7 @@ from ashare_quant.monitoring.performance_observation.storage import (
     observation_content_hash,
     publish_observation_artifact,
     read_observation_artifact,
+    source_content_hash,
 )
 from ashare_quant.monitoring.performance_observation.validation import (
     load_shadow_sources,
@@ -55,17 +58,41 @@ class PerformanceObservationService:
         reports_root: Path,
         config_path: Path,
         runs_root: Path = Path("runs"),
+        label_settings: AppSettings | None = None,
+        batch_signal_dates: int = 8,
     ) -> None:
         self.raw_store = ParquetDataStore(raw_root)
         self.label_store = LabelStore(processed_root)
         self.reports_root = reports_root
         self.config_path = config_path
         self.runs_root = runs_root
+        self.label_settings = label_settings
+        self.processed_root = processed_root
+        if batch_signal_dates < 1:
+            raise ValueError("batch_signal_dates must be positive")
+        self.batch_signal_dates = batch_signal_dates
 
     def run(self, observation_as_of: str) -> PerformanceObservationResult:
         """Publish only observations that mature for the first time by this cutoff."""
 
         _validate_date(observation_as_of)
+        destination = self.reports_root / "performance_observation" / observation_as_of
+        if self.label_settings is not None:
+            existing = read_observation_artifact(destination)
+            if existing is not None:
+                rows, manifest = existing
+                if manifest.get("schema_version") != 2:
+                    raise DataValidationError("legacy observation date cannot be upgraded in place")
+                if manifest.get("config_hash") != config_hash(self.config_path):
+                    raise DataValidationError("observation configuration changed")
+                return PerformanceObservationResult(
+                    observation_as_of,
+                    len(rows),
+                    int(rows.label_status.eq("available").sum()),
+                    destination,
+                    destination / "manifest.json",
+                    idempotent=True,
+                )
         calendar = self.raw_store.read_dataset(get_dataset_spec("trade_cal"))
         sessions = open_sessions(calendar)
         require_observation_session(sessions, observation_as_of)
@@ -74,6 +101,15 @@ class PerformanceObservationService:
             reports_root=self.reports_root,
             runs_root=self.runs_root,
             observation_as_of=observation_as_of,
+            **(
+                {
+                    "signal_cutoff": maturity_sessions[-7]
+                    if len(maturity_sessions) >= 7
+                    else "00000000"
+                }
+                if self.label_settings is not None
+                else {}
+            ),
         )
         shadow = normalize_shadow_lineage(shadow)
         if shadow.empty:
@@ -92,6 +128,20 @@ class PerformanceObservationService:
             sessions=maturity_sessions,
             observation_as_of=observation_as_of,
         )
+        backlog_rows = 0
+        total_mature_rows = len(candidates)
+        previously_observed_rows = 0
+        if self.label_settings is not None:
+            if not history.empty:
+                seen = pd.MultiIndex.from_frame(history[list(OBSERVATION_KEY)])
+                candidates = candidates.loc[
+                    ~pd.MultiIndex.from_frame(candidates[list(OBSERVATION_KEY)]).isin(seen)
+                ].copy()
+            previously_observed_rows = total_mature_rows - len(candidates)
+            dates = sorted(candidates.signal_date.astype(str).unique())
+            selected_dates = dates[: self.batch_signal_dates]
+            backlog_rows = int((~candidates.signal_date.isin(selected_dates)).sum())
+            candidates = candidates.loc[candidates.signal_date.isin(selected_dates)].copy()
         mature_signal_dates = set(candidates["signal_date"].astype(str))
         shadow_hashes = {
             source_key: digest
@@ -103,7 +153,17 @@ class PerformanceObservationService:
             for manifest in shadow_manifests
             if str(manifest.get("source_signal_date")) in mature_signal_dates
         ]
-        labels = self._load_labels(candidates)
+        source_frames: dict[str, DataFrame] | None = None
+        if self.label_settings is None:
+            labels = self._load_labels(candidates)
+        else:
+            labels, source_frames = build_mature_labels(
+                candidates,
+                as_of=observation_as_of,
+                raw_root=self.raw_store.root,
+                processed_root=self.processed_root,
+                settings=self.label_settings,
+            )
         built = _join_labels(candidates, labels, observation_as_of)
         new_rows = _enforce_append_only(built, history)
         new_rows = (
@@ -126,6 +186,31 @@ class PerformanceObservationService:
             labels=labels,
         )
 
+        if source_frames is not None:
+            assert self.label_settings is not None
+            manifest["schema_version"] = 2
+            manifest["label_generation"] = {
+                "contract": "frozen_keys_cutoff_inputs_v1",
+                "settings": self.label_settings.labels.model_dump(mode="json"),
+                "input_hashes": {
+                    name: source_content_hash(frame) for name, frame in source_frames.items()
+                },
+            }
+            manifest["coverage"] = {
+                "total_mature_rows": total_mature_rows,
+                "previously_observed_rows": previously_observed_rows,
+                "new_mature_rows": len(new_rows),
+                "backlog_rows": backlog_rows,
+                "available_rows": int(new_rows.label_status.eq("available").sum()),
+                "reason_counts": new_rows.label_status.value_counts().to_dict(),
+            }
+            manifest["source_identity_hash"] = canonical_payload_hash(
+                [
+                    manifest["source_identity_hash"],
+                    manifest["label_generation"],
+                    manifest["coverage"],
+                ]
+            )
         existing = read_observation_artifact(output_dir)
         if existing is not None:
             existing_rows, existing_manifest = existing
@@ -153,6 +238,7 @@ class PerformanceObservationService:
             observations=new_rows,
             metrics=metrics,
             manifest=manifest,
+            source_frames=source_frames,
         )
         return PerformanceObservationResult(
             observation_as_of,
@@ -205,7 +291,9 @@ class PerformanceObservationService:
         calendar: tuple[str, ...],
         labels: DataFrame,
     ) -> dict[str, Any]:
-        label_manifest = read_manifest(self.label_store.dataset_dir)
+        label_manifest = (
+            read_manifest(self.label_store.dataset_dir) if self.label_settings is None else None
+        )
         label_manifest_identity = (
             {
                 "schema_version": label_manifest.get("schema_version"),
@@ -317,24 +405,15 @@ def _model_lineage(shadow_manifests: list[dict[str, Any]]) -> list[dict[str, Any
 
 
 def _expand_horizons(shadow: DataFrame) -> DataFrame:
-    frames: list[DataFrame] = []
-    for _, row in shadow.iterrows():
-        role = str(row["model_role"])
-        if role == "multi_horizon_ensemble":
-            horizons = SUPPORTED_HORIZONS
-        else:
-            value = pd.to_numeric(pd.Series([row["native_horizon"]]), errors="coerce").iloc[0]
-            if pd.isna(value):
-                raise DataValidationError(f"shadow model lacks native horizon: {role}")
-            horizons = (int(value),)
-        for horizon in horizons:
-            record = row.to_dict()
-            record["signal_date"] = str(row["trade_date"])
-            record["horizon"] = horizon
-            frames.append(pd.DataFrame([record]))
-    if not frames:
-        return pd.DataFrame()
-    result = pd.concat(frames, ignore_index=True)
+    ordinary = shadow.loc[shadow.model_role.ne("multi_horizon_ensemble")].copy()
+    ordinary["horizon"] = pd.to_numeric(ordinary.native_horizon, errors="raise").astype(int)
+    ensemble = shadow.loc[shadow.model_role.eq("multi_horizon_ensemble")].merge(
+        pd.DataFrame({"horizon": SUPPORTED_HORIZONS}), how="cross"
+    )
+    result = pd.concat([ordinary, ensemble], ignore_index=True)
+    result["signal_date"] = result.trade_date.astype(str)
+    if not set(result.horizon).issubset(SUPPORTED_HORIZONS):
+        raise DataValidationError("unsupported prospective horizon")
     if result.duplicated(list(OBSERVATION_KEY)).any():
         raise DataValidationError("expanded shadow predictions contain duplicate identities")
     return result
@@ -422,8 +501,10 @@ def _join_labels(
         raise DataValidationError("label entry/exit dates violate trade_cal maturity contract")
     available = merged["is_label_available"].fillna(False).astype(bool)
     returns = pd.to_numeric(merged["future_excess_ret"], errors="coerce")
-    if returns.loc[available].isna().any():
-        raise DataValidationError("available mature labels contain null future_excess_ret")
+    if not np.isfinite(returns.loc[available].to_numpy(dtype=float)).all():
+        raise DataValidationError(
+            "available mature labels contain null or non-finite future_excess_ret"
+        )
     if returns.loc[~available].notna().any():
         raise DataValidationError("unavailable mature labels contain future_excess_ret")
     reason = merged["label_unavailable_reason"].fillna("").astype(str)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -25,6 +26,7 @@ from ashare_quant.models.production_observation import (
     ProductionObservationResult,
 )
 from ashare_quant.models.shadow.schemas import ShadowPredictionResult
+from ashare_quant.monitoring.performance_observation.service import PerformanceObservationService
 from ashare_quant.monitoring.schemas import MonitoringResult
 from ashare_quant.orchestration.closed_loop import (
     ClosedLoopStage,
@@ -385,6 +387,7 @@ class ProductionPipeline:
         paper_trading: PaperTradingDailyRunner | None = None,
         shadow_prediction: ShadowPredictionRunner | None = None,
         monitoring: MonitoringRunner | None = None,
+        performance_observation: PerformanceObservationService | None = None,
         retraining: RetrainingEvaluationRunner | None = None,
         research_agent: ResearchAgentRunner | None = None,
         governance_snapshot: GovernanceSnapshotRunner | None = None,
@@ -407,6 +410,7 @@ class ProductionPipeline:
         self.observation = observation
         self.paper_trading = paper_trading
         self.shadow_prediction = shadow_prediction
+        self.performance_observation = performance_observation
         self.monitoring = monitoring
         self.retraining = retraining
         self.research_agent = research_agent
@@ -444,6 +448,7 @@ class ProductionPipeline:
                 name
                 for name, enabled in (
                     ("shadow_prediction", self.shadow_prediction is not None),
+                    ("performance_observation", self.performance_observation is not None),
                     ("monitoring", self.monitoring is not None),
                     ("retraining_evaluation", self.retraining is not None),
                     ("research_agent", self.research_agent is not None),
@@ -544,6 +549,16 @@ class ProductionPipeline:
                     else ()
                 ),
                 *(
+                    (
+                        (
+                            "performance_observation",
+                            lambda: self._observe_performance(resolved_as_of, state),
+                        ),
+                    )
+                    if self.performance_observation is not None
+                    else ()
+                ),
+                *(
                     (("monitoring", lambda: self._monitor(resolved_as_of, state)),)
                     if self.monitoring is not None
                     else ()
@@ -552,7 +567,7 @@ class ProductionPipeline:
                     (
                         (
                             "retraining_evaluation",
-                            lambda: self._retraining(resolved_as_of),
+                            lambda: self._retraining(resolved_as_of, state),
                         ),
                     )
                     if self.retraining is not None
@@ -828,7 +843,35 @@ class ProductionPipeline:
             },
         )
 
+    def _observe_performance(self, as_of: str, state: dict[str, Any]) -> StageResult:
+        if self.performance_observation is None:
+            raise DataValidationError("performance observation service unavailable")
+        result = self.performance_observation.run(as_of)
+        manifest = json.loads(result.manifest_path.read_text())
+        coverage = manifest.get("coverage", {})
+        state["observation_backlog_rows"] = int(coverage.get("backlog_rows", 0))
+        state["performance_observation_ready"] = True
+        warnings = []
+        if result.available_rows == 0:
+            warnings.append("INSUFFICIENT_OBSERVATIONS: no newly available mature rows")
+        if coverage.get("backlog_rows", 0):
+            warnings.append(f"mature observation backlog rows={coverage['backlog_rows']}")
+        return StageResult(
+            "success",
+            (str(result.manifest_path),),
+            {
+                "rows": result.observation_rows,
+                "available_rows": result.available_rows,
+                "coverage": coverage,
+            },
+            tuple(warnings),
+        )
+
     def _monitor(self, as_of: str, state: dict[str, Any]) -> StageResult:
+        if self.performance_observation is not None and not state.get(
+            "performance_observation_ready"
+        ):
+            raise DataValidationError("current performance observation failed; monitoring blocked")
         if self.monitoring is None:
             raise DataValidationError("monitoring service is unavailable")
         result = self.monitoring.run(as_of)
@@ -873,7 +916,13 @@ class ProductionPipeline:
             warnings,
         )
 
-    def _retraining(self, as_of: str) -> StageResult:
+    def _retraining(self, as_of: str, state: dict[str, Any] | None = None) -> StageResult:
+        if self.performance_observation is not None and not (state or {}).get("monitor_run_id"):
+            raise DataValidationError(
+                "current monitoring unavailable; retraining evaluation blocked"
+            )
+        if (state or {}).get("observation_backlog_rows", 0):
+            raise DataValidationError("observation backlog remains; retraining evaluation blocked")
         if self.retraining is None:
             raise DataValidationError("retraining trigger service is unavailable")
         result = self.retraining.evaluate(as_of)
@@ -881,6 +930,9 @@ class ProductionPipeline:
             "success",
             tuple(str(path) for path in result.request_paths),
             {
+                "evaluation_status": "INSUFFICIENT_OBSERVATIONS"
+                if not result.decisions
+                else "EVALUATED",
                 "triggered_count": result.triggered_count,
                 "decisions": [
                     {

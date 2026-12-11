@@ -22,6 +22,7 @@ def build_performance_summary(
         "schema_version": 1,
         "artifact_name": "performance_monitor_summary",
         "as_of": as_of,
+        "status": "INSUFFICIENT_OBSERVATIONS" if metrics.empty else "AVAILABLE",
         "models": normalized.to_dict("records"),
         "details": details,
         "warnings": warnings,
