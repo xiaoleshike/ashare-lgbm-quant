@@ -570,3 +570,96 @@ def _json(path: Path) -> dict[str, object]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert isinstance(payload, dict)
     return payload
+
+
+@pytest.mark.parametrize(
+    "filename", ["positions.parquet", "equity_curve.parquet", "trades.parquet"]
+)
+def test_session_failure_blocks_next_day_and_report_until_recovered(
+    tmp_path, monkeypatch, filename
+):
+    service = paper_fixture(tmp_path)
+    service.signal_provider = FixedSignals({("alpha", SIGNAL_DATE): [("000001.SZ", 0.9)]})
+    service.rebalance(SIGNAL_DATE)
+    original = paper_service_module.append_ledger
+
+    def broken(path, *args, **kwargs):
+        if path.name == filename:
+            raise OSError("injected crash")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(paper_service_module, "append_ledger", broken)
+        with pytest.raises(OSError, match="injected"):
+            service.execute(ENTRY_DATE)
+    with pytest.raises(DataValidationError, match="uncommitted"):
+        service.execute(NEXT_DATE)
+    with pytest.raises(DataValidationError, match="uncommitted"):
+        service.report(ENTRY_DATE)
+    service.execute(ENTRY_DATE)
+    service.execute(NEXT_DATE)
+    equity = pd.read_parquet(tmp_path / "paper/alpha/equity_curve.parquet")
+    assert len(equity) == 2
+    assert (equity.equity == equity.cash + equity.holdings_value).all()
+    assert equity.equity.max() < 110000
+
+
+def test_no_orders_still_marks_holdings_and_commit_detects_tamper(tmp_path):
+    service = paper_fixture(tmp_path)
+    service.signal_provider = FixedSignals({("alpha", SIGNAL_DATE): [("000001.SZ", 0.9)]})
+    service.rebalance(SIGNAL_DATE)
+    service.execute(ENTRY_DATE)
+    path = next((tmp_path / "raw/daily").glob("**/*.parquet"))
+    daily = pd.read_parquet(path)
+    daily.loc[(daily.trade_date == NEXT_DATE) & (daily.ts_code == "000001.SZ"), "close"] = 9.0
+    daily.to_parquet(path, index=False)
+    assert service.execute(NEXT_DATE).equity_rows_written == 1
+    path = tmp_path / "paper/alpha/equity_curve.parquet"
+    equity = pd.read_parquet(path)
+    assert equity.iloc[-1].equity < equity.iloc[0].equity
+    equity.loc[0, "cash"] += 100
+    equity.to_parquet(path, index=False)
+    with pytest.raises(DataValidationError, match="content mismatch"):
+        service.report(NEXT_DATE)
+
+
+def test_committed_session_cannot_fall_back_to_legacy_without_intent(tmp_path):
+    service = paper_fixture(tmp_path)
+    service.signal_provider = FixedSignals({("alpha", SIGNAL_DATE): [("000001.SZ", 0.9)]})
+    service.rebalance(SIGNAL_DATE)
+    service.execute(ENTRY_DATE)
+    (tmp_path / "paper/alpha/sessions" / ENTRY_DATE / "pending.json").unlink()
+    with pytest.raises(DataValidationError, match="invalid paper session"):
+        service.report(ENTRY_DATE)
+
+
+def test_partial_legacy_confirmations_block_execution(tmp_path):
+    service = paper_fixture(tmp_path, top_n=2)
+    service.signal_provider = FixedSignals(
+        {("alpha", SIGNAL_DATE): [("000001.SZ", 0.9), ("000002.SZ", 0.8)]}
+    )
+    service.rebalance(SIGNAL_DATE)
+    root = tmp_path / "paper/alpha"
+    orders = pd.read_parquet(root / "orders.parquet")
+    assert len(orders) == 2
+    orders.iloc[:1].assign(cash_delta=0.0).to_parquet(root / "trades.parquet", index=False)
+    with pytest.raises(DataValidationError, match="partially confirmed"):
+        service.execute(ENTRY_DATE)
+
+
+@pytest.mark.parametrize(
+    "dataset,code", [("stk_limit", "000002.SZ"), ("universe_daily", "000003.SZ")]
+)
+def test_missing_execution_constraint_never_fills(tmp_path, dataset, code):
+    service = paper_fixture(tmp_path)
+    base = "processed" if dataset == "universe_daily" else "raw"
+    path = next((tmp_path / base / dataset).glob("**/*.parquet"))
+    frame = pd.read_parquet(path)
+    frame.loc[~((frame.trade_date == ENTRY_DATE) & (frame.ts_code == code))].to_parquet(
+        path, index=False
+    )
+    service.signal_provider = FixedSignals({("alpha", SIGNAL_DATE): [(code, 0.9)]})
+    service.rebalance(SIGNAL_DATE)
+    service.execute(ENTRY_DATE)
+    trades = pd.read_parquet(tmp_path / "paper/alpha/trades.parquet")
+    assert not trades.status.eq("filled").any()

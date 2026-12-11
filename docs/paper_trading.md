@@ -63,3 +63,20 @@ All accounts use `environment=paper`, `broker_connected=false`, and
 equity events to immutable model and production artifacts. To replay independently,
 use a separate `paths.paper_trading` root with the same configuration and source
 artifacts.
+
+## Session commit visibility
+
+New executions publish `sessions/YYYYMMDD/pending.json` before ledger writes and
+`commit.json` last. The commit binds the input identity and logical rows of all
+three account ledgers. Readers verify these rows before using committed state.
+A pending earlier session blocks cross-session execution and reporting; retry the
+original session with unchanged inputs to recover. Legacy ledgers without session
+markers remain readable only when position/equity runs have trade confirmations.
+This compatibility check is not a retrospective certification of legacy accounts.
+
+Every execution session records an equity row even without orders. Current quote
+marks and stale carried marks are distinguished in the session commit. Reports
+expose the equity date and whether it matches the requested report date. Missing
+Universe or limit rows deny execution; a missing limit is not evidence of an
+unrestricted trading session. Existing account fees and historical ledgers are
+not migrated by this change.

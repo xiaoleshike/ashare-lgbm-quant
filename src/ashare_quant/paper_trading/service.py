@@ -17,6 +17,7 @@ import pandas as pd
 from ashare_quant.config.settings import AppSettings, PaperPortfolioSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.registry import ModelRegistry
+from ashare_quant.paper_trading.sessions import session_hashes, validate_account_history
 from ashare_quant.paper_trading.signals import PaperSignalProvider
 from ashare_quant.paper_trading.storage import append_ledger, payload_sha256, read_ledger
 from ashare_quant.utils.manifest import atomic_write_json, config_hash, current_git_info
@@ -358,19 +359,27 @@ class PaperTradingService:
         for portfolio in self.settings.paper_trading.portfolios:
             root = self._portfolio_root(portfolio.portfolio_id)
             orders = read_ledger(root / "orders.parquet")
+            validate_account_history(root, as_of)
             if orders.empty:
-                continue
+                orders = pd.DataFrame(columns=ORDER_COLUMNS)
             due = orders.loc[
                 orders["execution_rule"].astype(str).eq("next_open")
                 & orders["as_of"].astype(str).eq(previous_session)
             ].copy()
-            if due.empty:
+            committed = root / "sessions" / as_of / "commit.json"
+            if committed.exists():
+                validate_account_history(root, _date_after(as_of))
                 continue
             trades = read_ledger(root / "trades.parquet")
             handled = set(trades["order_id"].astype(str)) if not trades.empty else set()
-            due = due.loc[~due["order_id"].astype(str).isin(handled)]
-            if due.empty:
-                continue
+            pending = root / "sessions" / as_of / "pending.json"
+            due_ids = set(due["order_id"].astype(str))
+            if not pending.exists() and due_ids & handled:
+                if due_ids <= handled:
+                    continue
+                raise DataValidationError(
+                    "partially confirmed legacy paper session requires recovery"
+                )
             written_trades, written_equity = self._execute_portfolio(portfolio, as_of, due, prices)
             total_trades += written_trades
             total_equity += written_equity
@@ -592,6 +601,23 @@ class PaperTradingService:
                 )
             )
 
+        session = root / "sessions" / as_of
+        intent = {
+            "schema_version": 1,
+            "as_of": as_of,
+            "run_id": run_id,
+            "input_hash": payload_sha256(
+                {
+                    code: [price.open, price.close, price.can_buy, price.can_sell]
+                    for code, price in sorted(prices.items())
+                }
+            ),
+            "config_hash": config_hash(self.config_path),
+        }
+        pending_path = session / "pending.json"
+        if pending_path.exists() and _load_json(pending_path, "paper session") != intent:
+            raise DataValidationError("paper session recovery identity changed")
+        atomic_write_json(pending_path, intent)
         trade_frame = pd.DataFrame(trade_rows, columns=TRADE_COLUMNS)
         position_rows = self._position_rows(
             portfolio.portfolio_id, as_of, run_id, source_hash, positions, prices, touched
@@ -625,6 +651,20 @@ class PaperTradingService:
             trade_frame,
             unique_columns=("trade_id",),
             sort_columns=("as_of", "trade_id"),
+        )
+        atomic_write_json(
+            session / "commit.json",
+            {
+                **intent,
+                "ledger_hashes": session_hashes(root, run_id),
+                "valuation_status": {
+                    code: "OBSERVED"
+                    if code in prices and math.isfinite(prices[code].close)
+                    else "STALE"
+                    for code, position in positions.items()
+                    if position.shares > 0
+                },
+            },
         )
         return trade_count, equity_count
 
@@ -778,8 +818,8 @@ class PaperTradingService:
                    CAST(d.close AS DOUBLE) AS close,
                    CAST(l.up_limit AS DOUBLE) AS up_limit,
                    CAST(l.down_limit AS DOUBLE) AS down_limit,
-                   COALESCE(CAST(u.is_suspended AS BOOLEAN), FALSE) AS is_suspended,
-                   COALESCE(CAST(u.is_st AS BOOLEAN), FALSE) AS is_st
+                   COALESCE(CAST(u.is_suspended AS BOOLEAN), TRUE) AS is_suspended,
+                   COALESCE(CAST(u.is_st AS BOOLEAN), TRUE) AS is_st
             FROM read_parquet('{daily.as_posix()}', hive_partitioning=false) d
             LEFT JOIN read_parquet('{limits.as_posix()}', hive_partitioning=false) l
               ON CAST(d.trade_date AS VARCHAR)=CAST(l.trade_date AS VARCHAR)
@@ -794,6 +834,8 @@ class PaperTradingService:
             frame = connection.execute(query, [as_of]).fetch_df()
         if frame.empty:
             raise DataValidationError(f"paper execution has no daily prices for {as_of}")
+        if frame["ts_code"].duplicated().any():
+            raise DataValidationError("duplicate paper execution input keys")
         tolerance = self.settings.paper_trading.price_tolerance
         prices: dict[str, _Price] = {}
         for raw_row in frame.itertuples(index=False):
@@ -805,12 +847,12 @@ class PaperTradingService:
                     not row.is_suspended
                     and not row.is_st
                     and row.open > 0
-                    and (pd.isna(row.up_limit) or row.open < row.up_limit - tolerance)
+                    and (pd.notna(row.up_limit) and row.open < row.up_limit - tolerance)
                 ),
                 bool(
                     not row.is_suspended
                     and row.open > 0
-                    and (pd.isna(row.down_limit) or row.open > row.down_limit + tolerance)
+                    and (pd.notna(row.down_limit) and row.open > row.down_limit + tolerance)
                 ),
             )
         return prices
@@ -830,6 +872,7 @@ class PaperTradingService:
         return str(value)
 
     def _current_positions(self, portfolio_id: str, before_or_on: str) -> dict[str, _Position]:
+        validate_account_history(self._portfolio_root(portfolio_id), before_or_on)
         frame = read_ledger(self._portfolio_root(portfolio_id) / "positions.parquet")
         if frame.empty:
             return {}
@@ -856,6 +899,7 @@ class PaperTradingService:
         return positions
 
     def _current_cash(self, portfolio_id: str, before_or_on: str) -> float:
+        validate_account_history(self._portfolio_root(portfolio_id), before_or_on)
         trades = read_ledger(self._portfolio_root(portfolio_id) / "trades.parquet")
         if trades.empty:
             return self.settings.paper_trading.initial_cash
@@ -879,6 +923,14 @@ class PaperTradingService:
         return {
             "portfolio_id": portfolio.portfolio_id,
             "signal_type": portfolio.signal_type,
+            "valuation_as_of": None if latest is None else str(latest["as_of"]),
+            "valuation_status": (
+                "MISSING"
+                if latest is None
+                else "CURRENT"
+                if str(latest["as_of"]) == as_of
+                else "STALE"
+            ),
             "top_n": portfolio.top_n,
             "cash": (
                 self.settings.paper_trading.initial_cash

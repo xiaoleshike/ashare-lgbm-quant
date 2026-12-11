@@ -12,6 +12,7 @@ import pandas as pd
 
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.monitoring.schemas import PortfolioMetrics
+from ashare_quant.paper_trading.sessions import validate_account_history
 from ashare_quant.paper_trading.storage import read_ledger
 
 type DataFrame = pd.DataFrame
@@ -29,6 +30,8 @@ def build_portfolio_metrics(
     hashes: dict[str, str] = {}
     for portfolio_id in portfolio_ids:
         root = paper_root / portfolio_id
+        if (root / "sessions").exists():
+            validate_account_history(root, as_of + "~")
         account = _load_account(root / "account.json", portfolio_id)
         initial_cash = float(account["initial_cash"])
         ledgers = {
