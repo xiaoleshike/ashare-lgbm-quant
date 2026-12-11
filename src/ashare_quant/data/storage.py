@@ -232,6 +232,19 @@ class ParquetDataStore:
         if start_date is None and end_date is None:
             return sorted(self.dataset_dir(spec).glob("**/*.parquet"))
 
+        if start_date is None or end_date is None:
+            return [
+                path
+                for path in sorted(self.dataset_dir(spec).glob("year=*/month=*/data.parquet"))
+                if (
+                    start_date is None
+                    or path.parent.parent.name[5:] + path.parent.name[6:] >= start_date[:6]
+                )
+                and (
+                    end_date is None
+                    or path.parent.parent.name[5:] + path.parent.name[6:] <= end_date[:6]
+                )
+            ]
         months = months_in_range(start_date, end_date)
         files: list[Path] = []
         for year_month in months:

@@ -352,17 +352,26 @@ def prepare_ocf_to_profit(income: DataFrame, cashflow: DataFrame) -> DataFrame:
         return pd.DataFrame(columns=["ts_code", "end_date", "availability_date", "ocf_to_profit"])
     income_work = income[["ts_code", "end_date", "availability_date", "n_income"]].copy()
     cashflow_work = cashflow[["ts_code", "end_date", "availability_date", "n_cashflow_act"]].copy()
-    merged = income_work.merge(
-        cashflow_work,
-        on=["ts_code", "end_date"],
-        how="inner",
-        suffixes=("_income", "_cashflow"),
-    )
-    if merged.empty:
-        return pd.DataFrame(columns=["ts_code", "end_date", "availability_date", "ocf_to_profit"])
-    income_key = pd.to_numeric(merged["availability_date_income"], errors="coerce")
-    cashflow_key = pd.to_numeric(merged["availability_date_cashflow"], errors="coerce")
-    merged["availability_date"] = np.maximum(income_key, cashflow_key).astype("Int64").astype(str)
+    # Every publication event revalues the ratio using the two versions known
+    # at that event, independently within the same report period.
+    keys = ["ts_code", "end_date", "availability_date"]
+    events = pd.concat([income_work[keys], cashflow_work[keys]]).drop_duplicates()
+    with duckdb.connect() as connection:
+        connection.register("events", events)
+        connection.register("income_versions", income_work)
+        connection.register("cashflow_versions", cashflow_work)
+        merged = connection.execute(
+            """
+            SELECT e.*, i.n_income, c.n_cashflow_act
+            FROM events e
+            ASOF LEFT JOIN income_versions i
+              ON e.ts_code=i.ts_code AND e.end_date=i.end_date
+             AND e.availability_date>=i.availability_date
+            ASOF LEFT JOIN cashflow_versions c
+              ON e.ts_code=c.ts_code AND e.end_date=c.end_date
+             AND e.availability_date>=c.availability_date
+            """
+        ).fetch_df()
     merged["ocf_to_profit"] = pd.to_numeric(
         merged["n_cashflow_act"], errors="coerce"
     ) / pd.to_numeric(merged["n_income"], errors="coerce").replace(0, np.nan)

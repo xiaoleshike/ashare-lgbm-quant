@@ -664,3 +664,19 @@ def test_gap_repair_fetches_only_missing_dates(tmp_path, monkeypatch) -> None:
         "20240103",
         "20240104",
     }
+
+
+def test_single_bound_reads_all_matching_months(tmp_path):
+    store = ParquetDataStore(tmp_path)
+    spec = store_spec("daily")
+    for date in ("20231229", "20240102", "20240201"):
+        store.write(spec, MockClient().query("daily", trade_date=date))
+    assert store.read_dataset(spec, None, "20240131").trade_date.tolist() == [
+        "20231229",
+        "20240102",
+    ]
+    assert store.read_dataset(spec, "20240101", None).trade_date.tolist() == [
+        "20240102",
+        "20240201",
+    ]
+    assert store.read_dataset(spec, None, "20240101").trade_date.tolist() == ["20231229"]

@@ -1119,3 +1119,69 @@ class FakeFeatureStore:
         if not self.frames:
             return pd.DataFrame()
         return pd.concat(self.frames, ignore_index=True)
+
+
+def test_ocf_double_source_revisions_use_latest_known_components():
+    income = pd.DataFrame(
+        {
+            "ts_code": ["000001.SZ"] * 2,
+            "end_date": ["20231231"] * 2,
+            "ann_date": ["20240201", "20240301"],
+            "n_income": [10.0, 20.0],
+        }
+    )
+    cashflow = pd.DataFrame(
+        {
+            "ts_code": ["000001.SZ"] * 2,
+            "end_date": ["20231231"] * 2,
+            "ann_date": ["20240201", "20240401"],
+            "n_cashflow_act": [30.0, 80.0],
+        }
+    )
+    base = financial_base(["20240201", "20240301", "20240401", "20240501"])
+    for seed in (1, 2):
+        frame = build_fundamental_features(
+            base,
+            empty_financial_frame(),
+            income.sample(frac=1, random_state=seed),
+            empty_financial_frame(),
+            cashflow.sample(frac=1, random_state=seed),
+        )
+        assert frame.ocf_to_profit.tolist() == [3.0, 1.5, 4.0, 4.0]
+
+
+def test_feature_builder_retains_previous_month_financial_publication(tmp_path):
+    from ashare_quant.data.storage import ParquetDataStore
+
+    inputs = feature_fixture_inputs()
+    path = tmp_path / "balancesheet/year=2024/month=04/data.parquet"
+    path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "ts_code": ["000001.SZ"],
+            "ann_date": ["20240430"],
+            "f_ann_date": ["20240430"],
+            "end_date": ["20240331"],
+            "total_assets": [100.0],
+            "total_liab": [40.0],
+            "total_cur_assets": [20.0],
+            "total_cur_liab": [10.0],
+        }
+    ).to_parquet(path, index=False)
+    disk = ParquetDataStore(tmp_path)
+
+    class Source(FakeRawStore):
+        def read_dataset(self, spec, start_date=None, end_date=None):
+            if spec.name == "balancesheet":
+                return disk.read_dataset(spec, start_date, end_date)
+            return super().read_dataset(spec, start_date, end_date)
+
+    builder = FeatureBuilder(
+        Source(inputs),
+        FakeUniverseStore(inputs["universe"]),
+        FakeFeatureStore(),
+        load_settings("config/default.yaml"),
+    )
+    frame = builder.preview("20240520", "20240520").set_index("ts_code")
+    assert frame.loc["000001.SZ", "debt_to_assets"] == pytest.approx(0.4)
+    assert frame.loc["000001.SZ", "current_ratio"] == pytest.approx(2.0)

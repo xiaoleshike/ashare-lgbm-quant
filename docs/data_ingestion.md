@@ -658,3 +658,14 @@ Snapshot schema v2 captures enabled dependencies while holding the same configur
 writer lock (`paths.runs/.production.lock`). It compares the complete source inventory before
 and after copying, records a generation proof, then independently validates copied bytes. A
 research-only lock cannot establish source consistency.
+
+### Open-ended raw reads
+
+A missing start bound means all stored history through the end date; a missing
+end bound means all stored partitions from the start date onward. Partition
+selection is pruned by month and row selection still honors the exact inclusive
+date. In particular, financial feature builds must retain earlier-month filings.
+OCF/profit uses an announcement-event timeline within each report period, selecting
+the latest independently available income and cash-flow version at each event.
+Repairs to historical derived features require a new isolated derived snapshot;
+this implementation does not rewrite existing feature partitions or retrain models.
