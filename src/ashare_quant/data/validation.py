@@ -1,18 +1,29 @@
-"""Validation checks for canonical raw data."""
+"""Bounded-memory validation checks for canonical raw data."""
 
 from __future__ import annotations
 
+import hashlib
+import logging
 from dataclasses import dataclass, field
+from pathlib import Path
+from time import perf_counter
 from typing import Literal
 
+import duckdb
 import pandas as pd
 
+from ashare_quant.data.bounded_scan import (
+    ParquetScan,
+    append_frame,
+    primary_keys,
+    stage_observations,
+    validation_database,
+)
 from ashare_quant.data.datasets import DATASET_SPECS, DatasetSpec, get_dataset_spec
 from ashare_quant.data.exceptions import DataValidationError
-from ashare_quant.data.share_float_observations import BUSINESS_KEY, validate_observations
 from ashare_quant.data.storage import ParquetDataStore
 
-type DataFrame = pd.DataFrame
+LOGGER = logging.getLogger(__name__)
 ValidationStatus = Literal["valid", "invalid", "missing", "empty", "skipped_optional"]
 
 
@@ -27,216 +38,385 @@ class ValidationResult:
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
 
+@dataclass
+class _Quality:
+    counts: dict[str, int] = field(default_factory=dict)
+    samples: dict[str, list[dict[str, object]]] = field(default_factory=dict)
+
+    def add(self, name: str, frame: pd.DataFrame, mask: pd.Series) -> None:
+        self.counts[name] = self.counts.get(name, 0) + int(mask.sum())
+        samples = self.samples.setdefault(name, [])
+        if len(samples) < 5:
+            samples.extend(
+                {str(key): value for key, value in row.items()}
+                for row in frame.loc[mask].head(5 - len(samples)).to_dict("records")
+            )
+
+    def count(self, name: str) -> int:
+        return self.counts.get(name, 0)
+
+
 class DataValidator:
-    """Run schema, uniqueness, duplicate, and calendar coverage checks."""
+    """Run exact global checks with projected batches and private disk-backed SQL."""
 
     def __init__(self, store: ParquetDataStore) -> None:
         self._store = store
 
+    def _scan(self, spec: DatasetSpec) -> ParquetScan:
+        quality_columns = {
+            "daily": ("open", "high", "low", "close"),
+            "stk_limit": ("up_limit", "down_limit"),
+            "trade_cal": ("is_open",),
+        }
+        columns = [*spec.primary_key, spec.date_column or "", *quality_columns.get(spec.name, ())]
+        return ParquetScan(
+            sorted(self._store.dataset_dir(spec).glob("**/*.parquet")),
+            spec,
+            None if spec.name == "share_float" else columns,
+        )
+
     def validate_dataset(self, spec: DatasetSpec) -> ValidationResult:
-        """Validate one locally stored dataset."""
+        """Validate one dataset, logging low-overhead start/end resource telemetry."""
 
+        started = perf_counter()
+        outcome = "error"
+        LOGGER.info("data validation start dataset=%s %s", spec.name, _memory_usage())
         try:
-            status = self._store.status(spec)
-            frame = self._store.read_dataset(spec)
-        except DataValidationError as error:
-            return ValidationResult(spec.name, ok=False, status="invalid", errors=(str(error),))
-        if not status.exists:
-            if spec.optional:
-                return ValidationResult(
-                    spec.name,
-                    ok=True,
-                    status="skipped_optional",
-                    warnings=("optional dataset is not downloaded; skipped validation",),
-                )
-            return ValidationResult(
-                spec.name,
-                ok=False,
-                status="missing",
-                errors=("required dataset is not downloaded",),
-            )
-
-        errors: list[str] = []
-        warnings: list[str] = []
-        if frame.empty:
-            if spec.optional:
-                return ValidationResult(
-                    spec.name,
-                    ok=True,
-                    status="skipped_optional",
-                    warnings=("optional dataset is empty; skipped validation",),
-                )
-            return ValidationResult(
-                spec.name,
-                ok=False,
-                status="empty",
-                errors=("required dataset is empty",),
-            )
-
-        missing = [column for column in spec.required_columns if column not in frame.columns]
-        if missing:
-            errors.append(f"missing required columns: {missing}")
-
-        pk_columns = list(spec.primary_key)
-        missing_pk = [column for column in pk_columns if column not in frame.columns]
-        if missing_pk:
-            errors.append(f"missing primary-key columns: {missing_pk}")
-        elif frame.duplicated(subset=pk_columns).any():
-            duplicate_count = int(frame.duplicated(subset=pk_columns).sum())
-            errors.append(f"primary key is not unique; duplicate rows={duplicate_count}")
-
-        if spec.uses_trade_calendar and not spec.allow_empty_trading_days:
-            warnings.extend(self._missing_trading_days(spec, frame))
-
-        if spec.name == "daily":
-            warnings.extend(self._daily_ohlc_quality_warnings(frame))
-        if spec.name == "stk_limit":
-            limit_errors, limit_warnings = self._stk_limit_quality_messages(frame)
-            errors.extend(limit_errors)
-            warnings.extend(limit_warnings)
-        if spec.name == "share_float":
             try:
-                validate_observations(frame)
-            except DataValidationError as error:
-                errors.append(str(error))
-            if not errors:
-                ambiguous = frame.loc[frame.identity_status.eq("AMBIGUOUS")]
-                if not ambiguous.empty:
-                    groups = len(ambiguous[list(BUSINESS_KEY)].drop_duplicates())
-                    warnings.append(
-                        f"share_float AMBIGUOUS business identities={groups}; "
-                        f"observations={len(ambiguous)}; all variants retained, "
-                        "not resolved economic events; do not sum or select a winner"
-                    )
-                if frame.legacy_provenance.any():
-                    warnings.append(
-                        "share_float includes legacy observations with unknown requests"
-                    )
+                result = self._validate_dataset(spec)
+            except (DataValidationError, duckdb.Error) as error:
+                result = ValidationResult(spec.name, False, "invalid", errors=(str(error),))
+            outcome = result.status
+            return result
+        finally:
+            LOGGER.info(
+                "data validation end dataset=%s status=%s elapsed_seconds=%.3f %s",
+                spec.name,
+                outcome,
+                perf_counter() - started,
+                _memory_usage(),
+            )
 
+    def _validate_dataset(self, spec: DatasetSpec) -> ValidationResult:
+        scan = self._scan(spec)
+        if not scan.files:
+            return self._absent(spec, empty=False)
+        with validation_database() as connection:
+            if spec.name == "share_float":
+                return self._share_float(spec, scan, connection)
+            errors: list[str] = []
+            warnings: list[str] = []
+            missing = [c for c in spec.required_columns if c not in scan.columns]
+            if missing:
+                errors.append(f"missing required columns: {missing}")
+            missing_pk = [c for c in spec.primary_key if c not in scan.columns]
+            if missing_pk:
+                errors.append(f"missing primary-key columns: {missing_pk}")
+            columns = list(spec.primary_key)
+            if spec.date_column:
+                columns.append(spec.date_column)
+            if spec.name == "daily":
+                columns.extend(["ts_code", "trade_date", "open", "high", "low", "close"])
+            if spec.name == "stk_limit":
+                columns.extend(["ts_code", "trade_date", "up_limit", "down_limit"])
+            columns = list(dict.fromkeys(columns))
+            connection.execute("CREATE TABLE days (day VARCHAR)")
+            connection.execute("CREATE TABLE zero_limits (ts_code VARCHAR, trade_date VARCHAR)")
+            quality = _Quality()
+            rows = 0
+            key_buckets: set[int] = set()
+            for frame in scan.frames(columns):
+                if not len(frame):
+                    continue
+                if not missing_pk:
+                    keys = primary_keys(frame, spec.primary_key)
+                    if spec.date_column in spec.primary_key:
+                        date_key = keys[f"k{spec.primary_key.index(spec.date_column)}"]
+                        # Fixed cardinality; intrinsic month prefixes only affect work placement.
+                        prefixes = date_key.str.slice(0, 10).fillna("")
+                        mapping = {
+                            p: hashlib.sha256(p.encode()).digest()[0] for p in prefixes.unique()
+                        }
+                        buckets = prefixes.map(mapping)
+                    else:
+                        buckets = pd.Series(0, index=keys.index)
+                    for bucket, subset in keys.groupby(buckets, sort=False):
+                        number = int(bucket)
+                        append_frame(
+                            connection, f"keys_{number}", subset, create=number not in key_buckets
+                        )
+                        key_buckets.add(number)
+                rows += len(frame)
+                if spec.date_column in frame:
+                    append_frame(
+                        connection,
+                        "days",
+                        pd.DataFrame(
+                            {"day": frame[spec.date_column].astype(str).drop_duplicates()}
+                        ),
+                        create=False,
+                    )
+                if spec.name == "daily":
+                    self._daily_quality(frame, quality)
+                if spec.name == "stk_limit":
+                    self._limit_quality(frame, quality, connection)
+            if not rows:
+                return self._absent(spec, empty=True)
+            if not missing_pk:
+                names = ", ".join(f"k{i}" for i in range(len(spec.primary_key)))
+                duplicates = sum(
+                    _count(
+                        connection,
+                        "SELECT coalesce(sum(n - 1), 0) FROM "  # noqa: S608
+                        f"(SELECT count(*) n FROM keys_{bucket} GROUP BY {names})",
+                    )
+                    for bucket in sorted(key_buckets)
+                )
+                if duplicates:
+                    errors.append(f"primary key is not unique; duplicate rows={duplicates}")
+            if spec.uses_trade_calendar and not spec.allow_empty_trading_days:
+                if spec.date_column in scan.columns:
+                    warnings.extend(self._missing_trading_days(connection))
+            if spec.name == "daily":
+                warnings.extend(self._daily_messages(quality))
+            if spec.name == "stk_limit":
+                limit_errors, limit_warnings = self._limit_messages(quality, connection)
+                errors.extend(limit_errors)
+                warnings.extend(limit_warnings)
+            return ValidationResult(
+                spec.name,
+                not errors,
+                "invalid" if errors else "valid",
+                tuple(errors),
+                tuple(warnings),
+            )
+
+    @staticmethod
+    def _absent(spec: DatasetSpec, *, empty: bool) -> ValidationResult:
+        description = "empty" if empty else "not downloaded"
+        if spec.optional:
+            return ValidationResult(
+                spec.name,
+                True,
+                "skipped_optional",
+                warnings=(f"optional dataset is {description}; skipped validation",),
+            )
         return ValidationResult(
             spec.name,
-            ok=not errors,
-            status="invalid" if errors else "valid",
-            errors=tuple(errors),
-            warnings=tuple(warnings),
+            False,
+            "empty" if empty else "missing",
+            errors=(f"required dataset is {description}",),
         )
 
     @staticmethod
-    def _daily_ohlc_quality_warnings(frame: DataFrame) -> list[str]:
-        required = {"ts_code", "trade_date", "open", "high", "low", "close"}
-        if not required.issubset(frame.columns):
-            return []
-        prices = frame[["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
-        bad_mask = (
-            (prices["high"] < prices[["open", "close"]].max(axis=1))
-            | (prices["low"] > prices[["open", "close"]].min(axis=1))
-            | (prices["high"] < prices["low"])
-        )
-        if not bool(bad_mask.any()):
-            return []
-        dates = frame.loc[bad_mask, "trade_date"].astype(str)
-        pre_2020 = int((dates < "20200101").sum())
-        post_2020 = int((dates >= "20200101").sum())
-        samples = frame.loc[bad_mask, ["ts_code", "trade_date", "open", "high", "low", "close"]]
-        sample_text = samples.head(5).to_dict("records")
-        warnings: list[str] = []
-        if pre_2020:
-            warnings.append(
-                "daily has "
-                f"{pre_2020} pre-2020 invalid OHLC rows; cleaning rule: exclude rows; "
-                f"samples={sample_text}"
-            )
-        if post_2020:
-            warnings.append(
-                "daily has "
-                f"{post_2020} post-2020 invalid OHLC rows; cleaning rule: mark rows unavailable; "
-                f"samples={sample_text}"
-            )
-        return warnings
-
-    def _stk_limit_quality_messages(self, frame: DataFrame) -> tuple[list[str], list[str]]:
-        required = {"ts_code", "trade_date", "up_limit", "down_limit"}
-        if not required.issubset(frame.columns):
-            return [], []
-
-        working = frame[["ts_code", "trade_date", "up_limit", "down_limit"]].copy()
-        working["ts_code"] = working["ts_code"].astype(str)
-        working["trade_date"] = working["trade_date"].astype(str)
-        prices = working[["up_limit", "down_limit"]].apply(pd.to_numeric, errors="coerce")
-        up_limit = prices["up_limit"]
-        down_limit = prices["down_limit"]
-
-        null_mask = up_limit.isna() | down_limit.isna()
-        no_limit_mask = up_limit.eq(99999.99) & down_limit.eq(0)
-        zero_limit_mask = up_limit.eq(0) & down_limit.eq(0)
-        bad_order_mask = up_limit.lt(down_limit) & ~no_limit_mask
-        unexpected_nonpositive_mask = (
-            ((up_limit <= 0) | (down_limit <= 0)) & ~no_limit_mask & ~zero_limit_mask
-        )
-
+    def _share_float(
+        spec: DatasetSpec, scan: ParquetScan, connection: duckdb.DuckDBPyConnection
+    ) -> ValidationResult:
+        stage_observations(connection, scan, validate_combined=True)
+        if not _count(connection, "SELECT count(*) FROM observations"):
+            return DataValidator._absent(spec, empty=True)
         errors: list[str] = []
         warnings: list[str] = []
-        if bool(null_mask.any()):
-            errors.append(f"stk_limit has {int(null_mask.sum())} rows with null limit prices")
-        if bool(bad_order_mask.any()):
-            errors.append(
-                f"stk_limit has {int(bad_order_mask.sum())} rows where up_limit < down_limit"
+        missing = [c for c in spec.required_columns if c not in scan.columns]
+        if missing:
+            errors.append(f"missing required columns: {missing}")
+        duplicates = _count(
+            connection,
+            "SELECT coalesce(sum(n-1), 0) FROM "
+            "(SELECT count(*) n FROM observations GROUP BY observation_hash)",
+        )
+        if duplicates:
+            errors.extend(
+                [
+                    f"primary key is not unique; duplicate rows={duplicates}",
+                    "share_float duplicate observation hash",
+                ]
             )
-        if bool(unexpected_nonpositive_mask.any()):
-            samples = working.loc[unexpected_nonpositive_mask].head(5).to_dict("records")
-            errors.append(
-                "stk_limit has "
-                f"{int(unexpected_nonpositive_mask.sum())} unexpected non-positive limit rows; "
-                f"samples={samples}"
+        else:
+            mismatch = connection.execute(
+                "SELECT 1 FROM observations JOIN (SELECT ts_code, ann_date, float_date, "
+                "holder_name, share_type, count(DISTINCT observation_hash) n FROM observations "
+                "GROUP BY ts_code, ann_date, float_date, holder_name, share_type) "
+                "USING (ts_code, ann_date, float_date, holder_name, share_type) "
+                "WHERE variants != n LIMIT 1"
+            ).fetchone()
+            if mismatch:
+                errors.append("share_float identity ambiguity annotation mismatch")
+        if not errors:
+            groups = _count(
+                connection,
+                "SELECT count(*) FROM (SELECT DISTINCT ts_code, ann_date, float_date, "
+                "holder_name, share_type FROM observations WHERE variants > 1)",
             )
-
-        if bool(no_limit_mask.any()):
-            samples = working.loc[no_limit_mask].head(5).to_dict("records")
-            warnings.append(
-                "stk_limit has "
-                f"{int(no_limit_mask.sum())} no-price-limit sentinel rows "
-                "(up_limit=99999.99, down_limit=0); cleaning rule: treat as no limit, "
-                f"not as executable prices; samples={samples}"
-            )
-
-        if bool(zero_limit_mask.any()):
-            zero_rows = working.loc[zero_limit_mask, ["ts_code", "trade_date"]].drop_duplicates()
-            suspend = self._store.read_dataset(get_dataset_spec("suspend_d"))
-            unmatched_count: int | None = None
-            if not suspend.empty and {"ts_code", "trade_date"}.issubset(suspend.columns):
-                suspend_keys = suspend[["ts_code", "trade_date"]].copy()
-                suspend_keys["ts_code"] = suspend_keys["ts_code"].astype(str)
-                suspend_keys["trade_date"] = suspend_keys["trade_date"].astype(str)
-                merged = zero_rows.merge(
-                    suspend_keys.drop_duplicates(),
-                    on=["ts_code", "trade_date"],
-                    how="left",
-                    indicator=True,
-                )
-                unmatched_count = int((merged["_merge"] == "left_only").sum())
-            samples = working.loc[zero_limit_mask].head(5).to_dict("records")
-            if unmatched_count is None:
+            if groups:
+                count = _count(connection, "SELECT count(*) FROM observations WHERE variants > 1")
                 warnings.append(
-                    "stk_limit has "
-                    f"{int(zero_limit_mask.sum())} zero-limit rows (up_limit=0, down_limit=0); "
+                    f"share_float AMBIGUOUS business identities={groups}; observations={count}; "
+                    "all variants retained, not resolved economic events; "
+                    "do not sum or select a winner"
+                )
+            if _count(connection, "SELECT count(*) FROM observations WHERE legacy_provenance"):
+                warnings.append("share_float includes legacy observations with unknown requests")
+        return ValidationResult(
+            spec.name, not errors, "invalid" if errors else "valid", tuple(errors), tuple(warnings)
+        )
+
+    @staticmethod
+    def _daily_quality(frame: pd.DataFrame, quality: _Quality) -> None:
+        columns = ["ts_code", "trade_date", "open", "high", "low", "close"]
+        if not set(columns).issubset(frame.columns):
+            return
+        working = frame[columns]
+        prices = working[["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
+        bad = (
+            (prices.high < prices[["open", "close"]].max(axis=1))
+            | (prices.low > prices[["open", "close"]].min(axis=1))
+            | (prices.high < prices.low)
+        )
+        quality.add("bad", working, bad)
+        quality.add("pre", working, bad & (working.trade_date < "20200101"))
+        quality.add("post", working, bad & (working.trade_date >= "20200101"))
+
+    @staticmethod
+    def _daily_messages(quality: _Quality) -> list[str]:
+        warnings = []
+        for name, rule in (("pre", "exclude rows"), ("post", "mark rows unavailable")):
+            count = quality.count(name)
+            if count:
+                warnings.append(
+                    f"daily has {count} {name}-2020 invalid OHLC rows; "
+                    f"cleaning rule: {rule}; samples={quality.samples['bad']}"
+                )
+        return warnings
+
+    @staticmethod
+    def _limit_quality(
+        frame: pd.DataFrame, quality: _Quality, connection: duckdb.DuckDBPyConnection
+    ) -> None:
+        columns = ["ts_code", "trade_date", "up_limit", "down_limit"]
+        if not set(columns).issubset(frame.columns):
+            return
+        working = frame[columns].copy()
+        working["ts_code"] = working.ts_code.astype(str)
+        working["trade_date"] = working.trade_date.astype(str)
+        prices = working[["up_limit", "down_limit"]].apply(pd.to_numeric, errors="coerce")
+        up, down = prices.up_limit, prices.down_limit
+        sentinel = up.eq(99999.99) & down.eq(0)
+        zero = up.eq(0) & down.eq(0)
+        for name, mask in (
+            ("null", up.isna() | down.isna()),
+            ("order", up.lt(down) & ~sentinel),
+            ("nonpositive", ((up <= 0) | (down <= 0)) & ~sentinel & ~zero),
+            ("sentinel", sentinel),
+            ("zero", zero),
+        ):
+            quality.add(name, working, mask)
+        if zero.any():
+            append_frame(
+                connection,
+                "zero_limits",
+                working.loc[zero, ["ts_code", "trade_date"]].drop_duplicates(),
+                create=False,
+            )
+
+    def _limit_messages(
+        self, quality: _Quality, connection: duckdb.DuckDBPyConnection
+    ) -> tuple[list[str], list[str]]:
+        errors: list[str] = []
+        warnings: list[str] = []
+        for name, message in (
+            ("null", "rows with null limit prices"),
+            ("order", "rows where up_limit < down_limit"),
+            ("nonpositive", "unexpected non-positive limit rows"),
+        ):
+            count = quality.count(name)
+            if count:
+                suffix = f"; samples={quality.samples[name]}" if name == "nonpositive" else ""
+                errors.append(f"stk_limit has {count} {message}{suffix}")
+        if quality.count("sentinel"):
+            warnings.append(
+                f"stk_limit has {quality.count('sentinel')} no-price-limit sentinel rows "
+                "(up_limit=99999.99, down_limit=0); cleaning rule: treat as no limit, "
+                f"not as executable prices; samples={quality.samples['sentinel']}"
+            )
+        count = quality.count("zero")
+        if count:
+            suspend = self._scan(get_dataset_spec("suspend_d"))
+            connection.execute("CREATE TABLE suspension (ts_code VARCHAR, trade_date VARCHAR)")
+            available = False
+            if {"ts_code", "trade_date"}.issubset(suspend.columns):
+                for frame in suspend.frames(["ts_code", "trade_date"]):
+                    if not frame.empty:
+                        available = True
+                        append_frame(
+                            connection,
+                            "suspension",
+                            frame.astype(str).drop_duplicates(),
+                            create=False,
+                        )
+            samples = quality.samples["zero"]
+            if not available:
+                warnings.append(
+                    f"stk_limit has {count} zero-limit rows (up_limit=0, down_limit=0); "
                     "suspend_d is unavailable, so suspension status was not confirmed; "
                     f"samples={samples}"
                 )
-            elif unmatched_count == 0:
-                warnings.append(
-                    "stk_limit has "
-                    f"{int(zero_limit_mask.sum())} suspended zero-limit rows; cleaning rule: "
-                    "treat as no executable limit price and exclude from tradable universe; "
-                    f"samples={samples}"
-                )
             else:
-                errors.append(
-                    "stk_limit has "
-                    f"{unmatched_count} zero-limit rows without matching suspend_d records; "
-                    f"samples={samples}"
+                unmatched = _count(
+                    connection,
+                    "SELECT count(*) FROM (SELECT DISTINCT * FROM zero_limits) z "
+                    "WHERE NOT EXISTS (SELECT 1 FROM suspension s WHERE "
+                    "s.ts_code = z.ts_code AND s.trade_date = z.trade_date)",
                 )
-
+                if unmatched:
+                    errors.append(
+                        f"stk_limit has {unmatched} zero-limit rows without matching "
+                        f"suspend_d records; samples={samples}"
+                    )
+                else:
+                    warnings.append(
+                        f"stk_limit has {count} suspended zero-limit rows; cleaning rule: "
+                        "treat as no executable limit price and exclude from tradable universe; "
+                        f"samples={samples}"
+                    )
         return errors, warnings
+
+    def _missing_trading_days(self, connection: duckdb.DuckDBPyConnection) -> list[str]:
+        calendar = self._scan(get_dataset_spec("trade_cal"))
+        connection.execute("CREATE TABLE calendar (day VARCHAR, is_open BOOLEAN)")
+        available = False
+        if {"cal_date", "is_open"}.issubset(calendar.columns):
+            for frame in calendar.frames(["cal_date", "is_open"]):
+                if not frame.empty:
+                    available = True
+                    append_frame(
+                        connection,
+                        "calendar",
+                        pd.DataFrame(
+                            {
+                                "day": frame.cal_date.astype(str),
+                                "is_open": frame.is_open.astype(int) == 1,
+                            }
+                        ),
+                        create=False,
+                    )
+        if not available:
+            return ["trade_cal is unavailable; cannot check trading-day coverage"]
+        connection.execute(
+            "CREATE TABLE missing_days AS SELECT DISTINCT day FROM calendar c "
+            "WHERE is_open AND day >= (SELECT min(day) FROM days) "
+            "AND NOT EXISTS (SELECT 1 FROM days d WHERE d.day = c.day)"
+        )
+        count = _count(connection, "SELECT count(*) FROM missing_days")
+        if not count:
+            return []
+        preview = ", ".join(
+            row[0]
+            for row in connection.execute(
+                "SELECT day FROM missing_days ORDER BY day LIMIT 5"
+            ).fetchall()
+        )
+        return [f"missing {count} open trading days from trade_cal; first={preview}"]
 
     def validate_all(self, dataset_names: tuple[str, ...] | None = None) -> list[ValidationResult]:
         """Validate selected datasets, or all configured datasets."""
@@ -248,30 +428,22 @@ class DataValidator:
         )
         return [self.validate_dataset(spec) for spec in specs]
 
-    def _missing_trading_days(self, spec: DatasetSpec, frame: DataFrame) -> list[str]:
-        if spec.date_column is None or spec.date_column not in frame.columns:
-            return []
-        calendar = self._store.read_dataset(get_dataset_spec("trade_cal"))
-        if (
-            calendar.empty
-            or "cal_date" not in calendar.columns
-            or "is_open" not in calendar.columns
-        ):
-            return ["trade_cal is unavailable; cannot check trading-day coverage"]
 
-        dates = frame[spec.date_column].astype(str)
-        calendar_dates = calendar["cal_date"].astype(str)
-        min_date = str(dates.min())
-        max_date = str(calendar_dates.max())
-        open_days = calendar.loc[
-            (calendar["is_open"].astype(int) == 1)
-            & (calendar_dates >= min_date)
-            & (calendar_dates <= max_date),
-            "cal_date",
-        ].astype(str)
-        present_days = set(dates.unique())
-        missing_days = sorted(day for day in open_days.unique() if day not in present_days)
-        if not missing_days:
-            return []
-        preview = ", ".join(missing_days[:5])
-        return [f"missing {len(missing_days)} open trading days from trade_cal; first={preview}"]
+def _count(connection: duckdb.DuckDBPyConnection, query: str) -> int:
+    row = connection.execute(query).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def _memory_usage() -> str:
+    """Linux telemetry is optional and must never change a validation outcome."""
+
+    try:
+        values = {}
+        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+            key, _, value = line.partition(":")
+            if key in {"VmRSS", "VmHWM"}:
+                values[key] = value.strip()
+        return f"rss={values.get('VmRSS', 'unavailable')} hwm={values.get('VmHWM', 'unavailable')}"
+    except (OSError, UnicodeError):
+        return "rss=unavailable hwm=unavailable"

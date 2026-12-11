@@ -118,14 +118,12 @@ def capture_observations(
     return _annotate(pd.DataFrame(rows).drop_duplicates(subset="observation_hash"))
 
 
-def validate_observations(frame: pd.DataFrame) -> None:
-    """Recompute row identities and group ambiguity; never silently repair stored metadata."""
+def validate_observation_rows(frame: pd.DataFrame) -> None:
+    """Check row bindings; callers must separately check complete groups and uniqueness."""
 
     try:
         if not set(METADATA).issubset(frame.columns):
             raise DataValidationError("share_float incomplete observation metadata")
-        if frame.observation_hash.duplicated().any():
-            raise DataValidationError("share_float duplicate observation hash")
         for record in frame.to_dict("records"):
             raw = record["raw_row_json"]
             payload = json.loads(raw)
@@ -149,6 +147,19 @@ def validate_observations(frame: pd.DataFrame) -> None:
                 not requests and not record["legacy_provenance"]
             ):
                 raise DataValidationError("share_float missing request provenance")
+    except (TypeError, ValueError, KeyError) as error:
+        raise DataValidationError(f"share_float invalid observation encoding: {error}") from error
+
+
+def validate_observations(frame: pd.DataFrame) -> None:
+    """Recompute row identities and group ambiguity; never silently repair stored metadata."""
+
+    try:
+        if not set(METADATA).issubset(frame.columns):
+            raise DataValidationError("share_float incomplete observation metadata")
+        if frame.observation_hash.duplicated().any():
+            raise DataValidationError("share_float duplicate observation hash")
+        validate_observation_rows(frame)
         expected = _annotate(frame).set_index("observation_hash")
         observed = frame.set_index("observation_hash").loc[expected.index]
         for column in ("identity_status", "identity_variant_count"):

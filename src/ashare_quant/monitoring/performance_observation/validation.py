@@ -11,6 +11,10 @@ import pandas as pd
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.shadow.schemas import MODEL_ORIGINS, MODEL_ROLES
 from ashare_quant.models.shadow.storage import file_sha256, read_complete_manifest
+from ashare_quant.monitoring.performance_observation.historical_source import (
+    historical_shadow_publication,
+    validate_historical_sidecar,
+)
 from ashare_quant.monitoring.performance_observation.schemas import SUPPORTED_HORIZONS
 from ashare_quant.orchestration.publication import validate_production_publication
 
@@ -46,10 +50,19 @@ def load_shadow_sources(
         manifest = read_complete_manifest(directory)
         if manifest is None:
             raise DataValidationError(f"incomplete shadow artifact cannot be observed: {directory}")
-        summary = validate_production_publication(
+        historical = historical_shadow_publication(
             reports_root=reports_root,
             runs_root=runs_root,
-            as_of=signal_date,
+            directory=directory,
+            manifest=manifest,
+            signal_date=signal_date,
+        )
+        summary = (
+            validate_production_publication(
+                reports_root=reports_root, runs_root=runs_root, as_of=signal_date
+            )
+            if historical is None
+            else {"run_id": manifest["production_run_id"]}
         )
         if str(summary.get("run_id")) != str(manifest.get("production_run_id")):
             raise DataValidationError(
@@ -103,6 +116,23 @@ def load_shadow_sources(
             predictions_path = source_dir / "predictions.parquet"
             frame = normalize_shadow_lineage(pd.read_parquet(predictions_path))
             _validate_shadow_rows(frame, source_manifest, signal_date)
+            if historical is not None:
+                if source_manifest.get("prediction_rows") != len(frame):
+                    raise DataValidationError("historical shadow prediction_rows mismatch")
+                if source_name != "production":
+                    validate_historical_sidecar(
+                        result=historical,
+                        reports_root=reports_root,
+                        directory=source_dir,
+                        manifest=source_manifest,
+                        base_manifest=manifest,
+                        frame=frame,
+                        qualification_run_id=(
+                            source_dir.parent.name
+                            if source_name.startswith("qualification:")
+                            else None
+                        ),
+                    )
             frames.append(frame)
             source_key = (
                 signal_date if source_name == "production" else f"{signal_date}:{source_name}"

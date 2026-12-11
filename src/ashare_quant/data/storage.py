@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from ashare_quant.data.bounded_scan import ParquetScan
 from ashare_quant.data.datasets import DATASET_SPECS, DatasetSpec
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.share_float_observations import (
@@ -122,15 +123,10 @@ class ParquetDataStore:
         files = sorted(self.dataset_dir(spec).glob("**/*.parquet"))
         if not files:
             return DatasetStatus(name=spec.name, exists=False, rows=0, partitions=0)
-        frame = self.read_dataset(spec)
-        min_date: str | None = None
-        max_date: str | None = None
+        columns = None if spec.name == "share_float" else [spec.date_column or ""]
+        rows, min_date, max_date = ParquetScan(files, spec, columns).summary()
         snapshot_updated_at: str | None = None
         snapshot_age_days: int | None = None
-        if spec.date_column is not None and spec.date_column in frame.columns and not frame.empty:
-            dates = frame[spec.date_column].astype(str)
-            min_date = str(dates.min())
-            max_date = str(dates.max())
         if spec.partitioning == "snapshot":
             latest_mtime = max(file.stat().st_mtime for file in files)
             updated_at = datetime.fromtimestamp(latest_mtime, tz=UTC)
@@ -139,7 +135,7 @@ class ParquetDataStore:
         return DatasetStatus(
             name=spec.name,
             exists=True,
-            rows=len(frame),
+            rows=rows,
             partitions=len(files),
             min_date=min_date,
             max_date=max_date,

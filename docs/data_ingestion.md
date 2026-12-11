@@ -439,6 +439,43 @@ must still complete before that day's observations can be written.
 
 ## Data Quality Error Logs
 
+### Bounded Local Status and Validation
+
+`status` and incremental `max_date` use Parquet footer row counts and usable
+non-null string date statistics. Missing or insufficient statistics fall back
+to projected date batches, not a whole-history pandas frame. Directory labels
+are not data dates. Empty files, union-schema missing columns, nulls, snapshot
+freshness, and the public `read_dataset` API retain their existing behavior.
+
+Validation projects the columns needed by its checks into batches of at most
+65,536 rows. Exact primary-key checks use a private disk-backed DuckDB database,
+with one worker, a 256 MB SQL memory limit, and a 16 GB spill limit. When the
+intrinsic date is part of the key, normalized date-prefix hashes distribute keys
+over at most 256 temporary tables. Equal keys always reach the same table;
+collisions only increase work. Aggregation remains exact across files and
+batches, including nulls, numeric signed zero, and string-versus-number keys.
+Calendar and suspension checks also use projected batches and SQL joins.
+
+`share_float` validates row hashes, provider bindings and request provenance in
+batches, then checks complete per-file business groups in SQL. Legacy duplicates
+are removed only within their original file, including for status row counts.
+Validation additionally checks observation uniqueness and business-group counts
+across files. Batch-local ambiguity annotations are never accepted as complete
+group evidence. There is no fixed partition row-count cutoff or source rewrite.
+
+Temporary databases and spill files are removed on success or failure. They use
+Python's temporary-directory selection (`TMPDIR` where configured); operators
+must provision adequate **disk-backed** temporary storage, not a RAM filesystem.
+The database itself can grow with projected history; the spill limit is not a
+total disk quota. SQL limits are not a process-RSS cap: Arrow/Pandas batches,
+variable-width rows and Parquet dictionaries also consume memory. Resource
+exhaustion fails validation, rather than skipping checks or reducing history.
+Fixture tests do not establish full-market runtime or disk capacity.
+
+Each dataset logs validation start/end, elapsed seconds, and Linux RSS/high-water
+RSS when available. Missing platform telemetry never changes the outcome. These
+operational logs do not change data-quality or economic/execution policies.
+
 Data ingestion commands append structured JSONL records to:
 
 ```text

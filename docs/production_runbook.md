@@ -107,3 +107,40 @@ manifest.
 
 See [model_lifecycle.md](model_lifecycle.md), [incident_response.md](incident_response.md), and
 [recovery_manual.md](recovery_manual.md) for governed transitions and recovery.
+
+## Historical Shadow Publication Lineage
+
+A frozen shadow bundle retains its recorded `production_run_id` when a later
+production rerun replaces the date-level `production_summary.json`. If the IDs
+agree, observation uses the unchanged current production publication validator.
+A missing, malformed or invalid current summary is not permission to bypass that
+validator. Only a structurally valid summary with the expected artifact identity,
+matching signal date and a non-empty different run ID selects the narrow
+historical source path. This branch independently validates the original run
+recorded by the frozen shadow bundle; the rerun named by the current summary is
+not the source. This routing check does not establish that the rerun passed full
+current production publication validation. That separation is intentional.
+
+That path resolves exactly one run manifest under the configured runs root using
+a safe explicit identifier, never a latest-run guess or arbitrary glob. It checks
+the run schema, `production_daily` type, signal date, run and shadow identities,
+successful run state, and exactly one successful `shadow_prediction` stage with
+a successful result of the same name. The original result must independently pin
+the exact frozen `manifest.json` and `predictions.parquet` physical hashes and
+list their artifact paths. Logical hashes, prospective access policy and row
+lineage are still checked. Rehashing modified child files and their manifest
+does not replace the original publication pins. Ambiguous paths, duplicate runs,
+failed stages and missing evidence remain failures.
+
+Historical retrained and qualification sidecars require their **own two-file
+publication hash bindings** in that original stage. The base bundle's bindings
+cannot authorize a sidecar. Sidecar checks additionally bind the production
+shadow, model/training/validation lineage, referenced validation manifest and its
+children, and qualification isolation where applicable. Current producers usually
+record only the base pair in that stage; an unpinned historical sidecar therefore
+blocks observation explicitly. This resolver does not infer another authorization
+source or silently omit that sidecar. The current-ID sidecar path is unchanged.
+
+The resolver is read-only. It does not rewrite summaries, run records, shadow
+bundles or historical observations, and it does not authorize shadow regeneration
+or a new production/observation run.

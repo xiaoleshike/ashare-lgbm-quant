@@ -4,10 +4,105 @@ import duckdb
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from ashare_quant.data.datasets import get_dataset_spec
 from ashare_quant.data.storage import ParquetDataStore
 from ashare_quant.data.validation import DataValidator
+
+
+def _forbid_history(*args, **kwargs):
+    raise AssertionError("whole-history pandas read is forbidden")
+
+
+def test_status_and_validator_do_not_read_whole_history(tmp_path, monkeypatch) -> None:
+    store = ParquetDataStore(tmp_path)
+    spec = get_dataset_spec("cyq_chips")
+    for number in range(2):
+        path = store.dataset_dir(spec) / f"part{number}.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": ["20240102"],
+                "price": [1.0],
+                "percent": [20.0],
+            }
+        ).to_parquet(path, index=False)
+    monkeypatch.setattr(store, "read_dataset", _forbid_history)
+    assert store.status(spec).rows == 2
+    assert store.max_date(spec) == "20240102"
+    result = DataValidator(store).validate_dataset(spec)
+    assert result.errors == ("primary key is not unique; duplicate rows=1",)
+
+
+@pytest.mark.parametrize("statistics", [True, False])
+def test_status_matches_pandas_dates_with_nulls_and_schema_drift(
+    tmp_path, monkeypatch, statistics
+) -> None:
+    store = ParquetDataStore(tmp_path)
+    spec = get_dataset_spec("daily")
+    frames = [
+        pd.DataFrame({"trade_date": pd.Series(["20240103", None], dtype="string")}),
+        pd.DataFrame({"trade_date": ["20230101", None]}),
+        pd.DataFrame({"unrelated": [1]}),
+        pd.DataFrame({"trade_date": pd.Series([], dtype="string")}),
+    ]
+    for number, frame in enumerate(frames):
+        path = store.dataset_dir(spec) / f"part{number}.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_parquet(path, index=False, write_statistics=statistics)
+    expected = store.read_dataset(spec)
+    monkeypatch.setattr(store, "read_dataset", _forbid_history)
+    result = store.status(spec)
+    assert result.rows == len(expected)
+    assert (result.min_date, result.max_date) == (
+        expected.trade_date.astype(str).min(),
+        expected.trade_date.astype(str).max(),
+    )
+
+
+def test_cli_validate_uses_bounded_consumer(tmp_path, monkeypatch, capsys) -> None:
+    from ashare_quant import cli
+
+    store = ParquetDataStore(tmp_path)
+    spec = get_dataset_spec("stock_basic")
+    store.write(
+        spec,
+        pd.DataFrame({"ts_code": ["a"], "symbol": ["a"], "name": ["A"], "list_date": ["20240101"]}),
+    )
+    monkeypatch.setattr(ParquetDataStore, "read_dataset", _forbid_history)
+    assert (
+        cli.main(["data", "--storage-root", str(tmp_path), "validate", "--dataset", "stock_basic"])
+        == 0
+    )
+    assert "status=valid" in capsys.readouterr().out
+
+
+def test_update_max_date_uses_bounded_consumer(tmp_path, monkeypatch) -> None:
+    from ashare_quant.config import load_settings
+    from ashare_quant.data.ingestion import DataIngestionService
+
+    store = ParquetDataStore(tmp_path)
+    spec = get_dataset_spec("share_float")
+    store.write(
+        spec,
+        pd.DataFrame(
+            {
+                "ts_code": ["a"],
+                "ann_date": ["20240102"],
+                "float_date": ["20250102"],
+                "holder_name": ["A"],
+                "share_type": ["type"],
+                "float_share": [1.0],
+            }
+        ),
+    )
+    service = DataIngestionService(load_settings("config/default.yaml"), store=store)
+    monkeypatch.setattr(store, "read_dataset", _forbid_history)
+    monkeypatch.setattr(service, "_get_client", _forbid_history)
+    result = service.update(("share_float",), end_date="20240102")
+    assert result[0].skipped and result[0].message == "already up to date"
 
 
 def test_parquet_store_is_idempotent_by_primary_key(tmp_path) -> None:
