@@ -58,6 +58,31 @@
 3. 工作进程仅处理当日已到就绪时间且来源与冻结包一致的任务。精筛失败不会触发生产重跑。重复调度不会重复启动同一队列项。在报告仍有效且不存在未知扣费时，可按原日期与运行 ID 用 `screen --manual` 恢复可重试环节。关闭开关停止新任务，旧报告与尝试记录保留。
 4. 查看 `paths.runs/ai_screening/queue/<as_of>/<screen_id>.dispatch.json` 和对应的精筛状态。主流程退出码、任务已登记、两轮有效、可用于研究评价是四项不同检查。静态 HTML 需要按具体身份显式渲染。
 
+### G5 离线验收与启用前检查
+
+在仓库虚拟环境运行以下离线检查。使用临时目录和替代发送器，无需模型密钥。
+
+```bash
+.venv/bin/python -m pytest -q --tb=short \
+  tests/test_screening_scheduler_chain.py tests/test_screening_dispatch.py \
+  tests/test_screening_worker.py tests/test_screening_budget.py \
+  tests/test_screening_service.py tests/test_screening_projection.py \
+  tests/test_screening_records.py tests/test_screening_render.py \
+  tests/test_screening_recovery.py tests/test_production_scheduler.py \
+  tests/test_production_pipeline.py tests/test_render_daily_research_report.py
+```
+
+[跨日验收](../tests/test_screening_scheduler_chain.py)使用合成生产发布，调用实际 CLI、日期调度器、队列、工作进程处理函数、独立补跑、当日登记与 HTML 消费者。正常路径和凭据失败路径都使用相同的已验证试运行协议。进程启动在该测试内替换，另有[禁用模式子进程测试](../tests/test_screening_worker.py)。
+
+| 场景 | 预期结果 |
+|---|---|
+| 生产成功，精筛正常 | 当日只启动一个任务，两次模拟请求均能取得临时生产锁，五张卡与当日登记一致 |
+| 第二轮凭据失败 | 主流程成功，未发布五只。再次进入调度得到 `ALREADY_QUEUED`。核对失败类别后，获准的独立恢复只发送第二轮，日账本无重复收费，月账本包含此前试运行和探测 |
+| 已发布后重复调度或关闭开关 | 主流程跳过已成功日期，不重跑生产或 Paper。保留原协议后仍能回读旧报告。原调度记录保留启动时那次尝试的结果，补跑结果通过 `screen-validate` 和当日登记核对 |
+| 休市、日历不全、生产失败、试运行缺失、来源冲突 | 不发送模型请求。先核查日历、运行身份及队列记录，未知费用不自动重发 |
+
+自动启用前，在准备使用的配置下以 `screen-validate` 重读指定试运行，核对协议版本、来源及完成时刻。历史报告已过期时须确认它在当时按时完成。生产日历必须能解析试运行和新信号各自的下一开市日及 H5 复核日。仅在隔离日历中通过时，不能据此启用生产自动调用。还需单独确认持续外发授权和预算，并核对调度实际使用的配置。离线通过不会修改开关。
+
 ## 前瞻对照
 
 `screen-register` 要求预先指定 `--start`、`--end`（YYYYMMDD）、`--minimum-pairs`、`--minimum-coverage`、`--block-sessions`、`--cost-stress-bps` 及 `--max-drawdown`。
