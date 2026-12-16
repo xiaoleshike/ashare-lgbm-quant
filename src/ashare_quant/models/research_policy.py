@@ -24,6 +24,7 @@ type ResearchConsumer = Literal[
     "performance_observation",
     "challenger_paper_trading",
     "promotion_evidence",
+    "gpt_screening_evaluation",
 ]
 
 
@@ -94,7 +95,9 @@ def enforce_research_window(
     if start_date > end_date:
         raise DataValidationError("research window is reversed")
     lockbox = policy.prospective_lockbox
-    if consumer in lockbox.forbidden_consumers and end_date >= lockbox.start_date:
+    if (consumer == "gpt_screening_evaluation" and consumer not in lockbox.allowed_consumers) or (
+        consumer in lockbox.forbidden_consumers and end_date >= lockbox.start_date
+    ):
         raise DataValidationError(
             "RESEARCH_LOCKBOX_VIOLATION: "
             f"consumer={consumer} window={start_date}..{end_date} "

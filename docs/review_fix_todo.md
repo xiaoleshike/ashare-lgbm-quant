@@ -2,6 +2,9 @@
 
 Last reviewed: 2026-07-12
 
+> Historical findings, not a current task list. See the [development plan](development_plan.md)
+> and recheck each item against current code before acting.
+
 This document records issues found during the full project review across data
 ingestion, universe construction, label generation, and feature engineering.
 These items should be fixed before relying on the pipeline for model training or

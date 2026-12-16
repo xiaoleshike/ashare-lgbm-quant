@@ -11,6 +11,7 @@ htmlcov/
 !.env.example
 
 # Local secrets and machine-specific deployment overrides.
+/.gpt_apikey
 /deploy/systemd/ashare-quant.env
 /deploy/systemd/*.local
 /config/local.yaml

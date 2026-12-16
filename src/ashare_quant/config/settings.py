@@ -1084,6 +1084,34 @@ class ResearchAgentSettings(BaseModel):
     allow_advisory_language: bool = True
 
 
+class ScreeningPilot(BaseModel):
+    """Explicit identity of the operator-reviewed, timely two-round pilot."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    as_of: str = Field(pattern=r"^[0-9]{8}$")
+    run_id: str = Field(min_length=1)
+    screen_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ScreeningSettings(BaseModel):
+    """Single-provider screening. Explicit opt-in, independent of the old agent."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    mode: Literal["disabled", "manual", "automatic"] = "disabled"
+    pilot: ScreeningPilot | None = None
+    model: Literal["gpt-6.3-astra"] = "gpt-6.3-astra"
+    prompt_version: Literal["screen-v1", "screen-v2"] = "screen-v1"
+    evidence_version: Literal["session-h5-v1"] = "session-h5-v1"
+    first_effort: Literal["medium"] = "medium"
+    second_effort: Literal["high"] = "high"
+    first_output_tokens: int = Field(default=14000, ge=256, le=14000)
+    second_output_tokens: int = Field(default=6000, ge=256, le=6000)
+    round_timeout_seconds: int = Field(default=180, ge=1, le=180)
+    task_timeout_seconds: int = Field(default=480, ge=1, le=480)
+    daily_usd: float = Field(default=2.0, gt=0, le=2)
+    monthly_usd: float = Field(default=40.0, gt=0, le=40)
+
+
 class ResearchSettings(BaseModel):
     """Human-readable quantitative research reporting configuration."""
 
@@ -1091,6 +1119,7 @@ class ResearchSettings(BaseModel):
     explainability: ExplainabilitySettings = Field(default_factory=ExplainabilitySettings)
     decision_support: DecisionSupportSettings = Field(default_factory=DecisionSupportSettings)
     agent: ResearchAgentSettings = Field(default_factory=ResearchAgentSettings)
+    screening: ScreeningSettings = Field(default_factory=ScreeningSettings)
 
 
 class PromotionReviewSettings(BaseModel):

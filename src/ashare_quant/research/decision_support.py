@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -45,11 +46,13 @@ class InvestmentDecisionSupport:
         processed_root: Path,
         reports_root: Path,
         settings: DecisionSupportSettings,
+        freeze_screening: bool = False,
     ) -> None:
         self.raw_root = raw_root
         self.processed_root = processed_root
         self.reports_root = reports_root
         self.settings = settings
+        self.freeze_screening = freeze_screening
 
     def generate(self, as_of: str) -> DecisionSupportResult:
         """Generate deterministic JSON and Markdown from existing research artifacts."""
@@ -99,6 +102,17 @@ class InvestmentDecisionSupport:
             ),
             "stocks": records,
         }
+        if self.freeze_screening:
+            # Bind the exact T projection to this decision. A later screen may
+            # consume the values only if they still match at capture.
+            try:
+                from ashare_quant.models.shadow.storage import canonical_payload_hash
+                from ashare_quant.research.screening.enrichment import enrich
+
+                extra = enrich(self.raw_root, self.processed_root, as_of, codes)
+                payload["screening_projection_sha256"] = canonical_payload_hash(extra)
+            except Exception:
+                logging.getLogger(__name__).warning("SCREENING_PROJECTION_UNAVAILABLE")
         json_path = report_dir / "decision.json"
         markdown_path = report_dir / "decision_report.md"
         _publish(json_path, markdown_path, payload, _render_markdown(payload))

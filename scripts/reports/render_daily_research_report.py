@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
+import io
 import json
 import os
+import sys
 import tempfile
 from collections import Counter
 from collections.abc import Callable
@@ -32,6 +35,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--as-of", required=True, help="Report date in YYYYMMDD.")
+    parser.add_argument("--screen-id", help="Exact screening artifact ID to include.")
+    parser.add_argument("--production-run-id", help="Production run that supplied the candidates.")
+    parser.add_argument("--config", type=Path, help="Project YAML configuration for screening.")
     parser.add_argument(
         "--reports-root",
         type=Path,
@@ -54,11 +60,12 @@ def main() -> int:
     report_dir = args.reports_root / args.as_of
     output = args.output or report_dir / "daily_report.html"
     try:
-        summary = load_json_object(report_dir / "research_summary.json")
-        candidates = load_candidates(report_dir / "candidates.csv")
+        hashes: dict[str, str] = {}
+        summary = load_json_object(report_dir / "research_summary.json", hashes)
+        candidates = load_candidates(report_dir / "candidates.csv", hashes)
         markdown = load_text(report_dir / "daily_report.md")
         validate_identity(summary, candidates, args.as_of)
-        document = render_html(summary, candidates, markdown)
+        document = render_html(summary, candidates, markdown, screening_html(args, hashes))
         atomic_write_text(output, document)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"daily report rendering failed: {error}")
@@ -67,24 +74,66 @@ def main() -> int:
     return 0
 
 
-def load_json_object(path: Path) -> JsonObject:
+def screening_html(args: argparse.Namespace, hashes: dict[str, str]) -> str:
+    """Keep validated screening separate from the standalone quantitative report."""
+    if args.screen_id is None and args.production_run_id is None:
+        return '<p class="muted">量化日报 · 未指定 GPT 精筛版本。</p>'
+    try:
+        if not args.screen_id or not args.production_run_id:
+            raise ValueError("screening IDs must be supplied together")
+        # Running this script directly does not put the repository's src layout on sys.path.
+        source = str(Path(__file__).resolve().parents[2] / "src")
+        if source not in sys.path:
+            sys.path.insert(0, source)
+        from ashare_quant.config import load_settings
+        from ashare_quant.research.screening.render import html_section
+        from ashare_quant.research.screening.service import load_report
+
+        settings = load_settings(args.config)
+        if settings.paths.reports.resolve() != args.reports_root.resolve():
+            raise ValueError("screening reports root differs")
+        report = load_report(settings, args.as_of, args.production_run_id, args.screen_id)
+        # Compare the exact bytes used by the page, even if publication changed mid-read.
+        if any(report["batch"]["source_hashes"][k] != v for k, v in hashes.items()):
+            raise ValueError("screening publication differs")
+        return html_section(report)
+    except Exception:
+        # Never echo untrusted report or configuration values from a loader exception.
+        print(
+            "GPT screening unavailable. Quantitative report rendered independently.",
+            file=sys.stderr,
+        )
+        return (
+            '<section class="notice"><h2>GPT 精选五只 · 展示失败</h2>'
+            "<p>精筛版本未通过加载或校验。请核对配置、生产运行及精筛版本。"
+            "下方仅展示原量化结果。</p></section>"
+        )
+
+
+def _source(path: Path, hashes: dict[str, str] | None) -> str:
+    raw = path.read_bytes()
+    if hashes is not None:
+        hashes[path.name] = hashlib.sha256(raw).hexdigest()
+    return raw.decode("utf-8")
+
+
+def load_json_object(path: Path, hashes: dict[str, str] | None = None) -> JsonObject:
     """Load a required JSON object."""
 
     if not path.is_file():
         raise ValueError(f"required research summary is missing: {path}")
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(_source(path, hashes))
     if not isinstance(payload, dict):
         raise ValueError(f"research summary must contain a JSON object: {path}")
     return cast(JsonObject, payload)
 
 
-def load_candidates(path: Path) -> list[dict[str, str]]:
+def load_candidates(path: Path, hashes: dict[str, str] | None = None) -> list[dict[str, str]]:
     """Load candidate rows without changing their stored rank order."""
 
     if not path.is_file():
         raise ValueError(f"required candidate file is missing: {path}")
-    with path.open("r", encoding="utf-8", newline="") as file:
-        rows = list(csv.DictReader(file))
+    rows = list(csv.DictReader(io.StringIO(_source(path, hashes), newline="")))
     required = {"rank", "ts_code", "prediction_score", "trade_date", "model_id"}
     if rows and not required.issubset(rows[0]):
         raise ValueError(f"candidate file is missing columns: {sorted(required - rows[0].keys())}")
@@ -116,6 +165,7 @@ def render_html(
     summary: JsonObject,
     candidates: list[dict[str, str]],
     markdown: str,
+    screening: str = "",
 ) -> str:
     """Build a self-contained HTML dashboard from structured report artifacts."""
 
@@ -175,6 +225,9 @@ details {{ background:var(--paper); border:1px solid var(--line); padding:14px 1
 summary {{ cursor:pointer; font-weight:650; }} pre {{ white-space:pre-wrap; overflow-wrap:anywhere;
   background:#f8f9fa; border:1px solid var(--line); padding:14px; }}
 .notice {{ border-left:4px solid var(--warn); padding:10px 12px; background:#fff8ef; }}
+#gpt-screen article {{ border-top:1px solid var(--line); margin-top:14px; break-inside:avoid; }}
+#gpt-screen article h3 {{ font-size:16px; margin-top:12px; }}
+#gpt-screen article strong {{ display:inline-block; min-width:5em; }}
 @media (max-width:800px) {{ .kpis {{ grid-template-columns:repeat(2,1fr); }}
   .layout {{ grid-template-columns:1fr; }}
   main {{ width:min(100% - 18px,1180px); margin-top:10px; }} }}
@@ -191,10 +244,11 @@ summary {{ cursor:pointer; font-weight:650; }} pre {{ white-space:pre-wrap; over
 <div class="kpis">
   {kpi("模型打分股票", prediction_count)}
   {kpi("过滤后候选", candidate_count)}
-  {kpi("报告展示", top_count)}
+  {kpi("量化榜展示", top_count)}
   {kpi("风险提示股票", len(risks))}
 </div>
 {render_warning_block(warnings)}
+{screening}
 <div class="layout">
 <div>
   <section><h2>候选排名 Top {top_count}</h2>

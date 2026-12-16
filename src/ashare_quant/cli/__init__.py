@@ -930,6 +930,9 @@ def add_research_agent_parser(
         help="Override the configured reports root.",
     )
     commands = parser.add_subparsers(dest="research_agent_command", required=True)
+    from ashare_quant.research.screening.commands import add_screening_commands
+
+    add_screening_commands(commands)
     for name, help_text in (
         ("generate", "Generate or idempotently reuse one research-agent report."),
         ("validate", "Validate sources and one published research-agent report."),
@@ -3071,6 +3074,10 @@ def run_research_agent_command(args: argparse.Namespace) -> int:
 
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
+    if args.research_agent_command.startswith("screen"):
+        from ashare_quant.research.screening.commands import run_screening_command
+
+        return run_screening_command(args, settings)
     reports_root = settings.paths.reports if args.reports_root is None else Path(args.reports_root)
     service = ResearchAgentService(
         settings=settings.research.agent,
@@ -3356,6 +3363,8 @@ def run_pipeline_command(args: argparse.Namespace) -> int:
                 processed_root=settings.paths.processed_data,
                 reports_root=reports_root,
                 settings=settings.research.decision_support,
+                freeze_screening=settings.research.screening.mode != "disabled"
+                and not args.dry_run,
             ),
             observation=ProductionObservationRecorder(reports_root),
             paper_trading=PaperTradingService(
@@ -3426,6 +3435,16 @@ def run_pipeline_command(args: argparse.Namespace) -> int:
         except ProductionLockError as error:
             print(f"production run blocked: {error}", file=sys.stderr)
             return 3
+        if settings.research.screening.mode == "automatic" and not args.dry_run:
+            # The production result has already been committed. A screening failure
+            # must never enter the scheduler's retry loop or rerun Paper.
+            try:
+                from ashare_quant.research.screening.dispatch import dispatch
+
+                screening_status = dispatch(settings, config_path, scheduler_result, dry_run=False)
+            except Exception:
+                screening_status = "DISPATCH_FAILED"
+            print(f"ai_screening status={screening_status}", file=sys.stderr)
         if scheduler_result.status == "skipped":
             print(
                 "pipeline_production: status=skipped "

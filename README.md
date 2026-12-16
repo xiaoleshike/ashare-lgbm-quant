@@ -1,8 +1,12 @@
 # A-share LightGBM Quant
 
-Production-oriented research scaffold for China A-share stock selection, feature research,
-walk-forward validation, and backtesting. Phase 0 contains the package structure, typed
-configuration, structured logging, CLI hooks, tooling, and smoke tests.
+A-share research and operations system for ingestion, point-in-time features,
+LightGBM ranking, walk-forward evaluation, executable simulation and governed
+observation. Operational jobs and research qualification are separate.
+
+Start with the [repository instructions](AGENTS.md), [development plan and acceptance
+criteria](docs/development_plan.md) and [system administrator guide](docs/system_administrator_guide.md).
+The commands below illustrate different workflows, not a sequence to run on a live store.
 
 ## Quick start
 
@@ -14,14 +18,14 @@ make lint
 make typecheck
 ```
 
-Set `TUSHARE_TOKEN` in the process environment before running data-ingestion workflows.
-Phase 0 does not download market data or train models.
+Offline fixture tests do not require a provider token. Before authorized data writes,
+read the [ingestion and maintenance guide](docs/data_ingestion.md).
 
 ## Development verification
 
-CI runs for pushes to `main`, pull requests targeting `main`, and manual dispatch. It uses Python
-3.12 and the editable `.[dev]` installation. CI requires no Tushare token, paid API, production
-market data, or environment file; tests use fixtures and temporary directories.
+Use the local Python 3.12 environment with the editable `.[dev]` installation.
+Offline checks use fixtures and temporary directories. A configured workflow is
+not evidence of a successful CI run.
 
 ```bash
 pytest
@@ -33,12 +37,8 @@ git diff --check
 
 ## Data ingestion
 
-Phase 1 adds Tushare raw data ingestion and partitioned Parquet storage.
-Set the token only in the process environment:
-
-```bash
-export TUSHARE_TOKEN=your-token
-```
+Tushare ingestion writes partitioned Parquet. Supply `TUSHARE_TOKEN` through the
+process environment only. Check the target storage root and exclude concurrent writers.
 
 Common commands:
 
@@ -60,8 +60,9 @@ ashare-quant data init --dataset fund_basic --dataset fund_daily --start-date 20
 ashare-quant data init --dataset income --dataset balancesheet --start-date 20200101
 ```
 
-Use `--all-datasets` only when you intentionally want every configured Tushare
-endpoint, including ETF, option, financial, macro, reference, and special datasets.
+Use `--all-datasets` only for intentional, supervised maintenance. Initialization
+of the full registry requires both date bounds. An optional endpoint may be skipped
+even when the command exits successfully.
 
 ## Feature diagnostics
 
