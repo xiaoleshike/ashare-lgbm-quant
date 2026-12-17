@@ -94,13 +94,23 @@ def _evidence(
     date: str = "20260729",
 ) -> PromotionEvidencePaths:
     performance_dir = reports_root / "performance_observation" / date
+    from tests.shadow_receipts import metric_receipts
+
+    days = [f"202607{day:02d}" for day in range(1, 21)]
+    timing = metric_receipts(date, [(candidate_id, 5, days, 5)])
     performance_metrics = _write(
         performance_dir / "metrics.json",
         {
             "available_rows": 100,
             "mature_sessions": 20,
+            "shadow_timing": timing,
             "daily": [
-                {"model_id": candidate_id, "signal_date": f"202607{day:02d}"}
+                {
+                    "model_id": candidate_id,
+                    "signal_date": f"202607{day:02d}",
+                    "horizon": 5,
+                    "observations": 5,
+                }
                 for day in range(1, 21)
             ],
         },
@@ -182,6 +192,7 @@ def _evidence(
                 "available_rows": 100,
                 "model_ids": [candidate_id],
                 "metrics_file_sha256": file_sha256(performance_metrics),
+                "metrics_summary": {"timing_hash": timing["timing_hash"]},
             },
         ),
         monitoring_summary=_write(
@@ -555,16 +566,28 @@ def test_gate_critical_candidate_alert_blocks_promotion(tmp_path: Path) -> None:
     assert result.status == "FAIL"
 
 
-def test_gate_insufficient_prospective_observation_fails(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["insufficient", "missing_timing", "late"])
+def test_gate_insufficient_prospective_observation_fails(tmp_path: Path, mode: str) -> None:
     models_root = tmp_path / "models"
     reports_root = tmp_path / "reports"
     _, champion_id, candidate_id = _setup_registry(models_root)
     evidence = _evidence(reports_root, candidate_id, champion_id)
     metrics_path = reports_root / "performance_observation" / "20260729" / "metrics.json"
     metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
-    metrics["mature_sessions"] = 5
-    metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
     manifest = json.loads(evidence.performance_observation.read_text(encoding="utf-8"))
+    if mode == "insufficient":
+        metrics["mature_sessions"] = 5
+    elif mode == "missing_timing":
+        metrics.pop("shadow_timing")
+    else:
+        from ashare_quant.monitoring.performance_observation.timing import _summarize
+
+        records = metrics["shadow_timing"]["records"]
+        records[0]["source"]["published_at"] = records[0]["deadline"]
+        records[0]["status"] = "LATE"
+        metrics["shadow_timing"] = _summarize(records)
+        manifest["metrics_summary"]["timing_hash"] = metrics["shadow_timing"]["timing_hash"]
+    metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
     manifest["metrics_file_sha256"] = file_sha256(metrics_path)
     evidence.performance_observation.write_text(json.dumps(manifest), encoding="utf-8")
     request = PromotionGovernanceService(models_root=models_root, reports_root=reports_root).create(

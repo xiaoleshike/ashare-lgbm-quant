@@ -16,6 +16,7 @@ from ashare_quant.models.shadow.scoring import add_score_percentile, score_chall
 from ashare_quant.models.shadow.service import PREDICTION_COLUMNS
 from ashare_quant.models.shadow.storage import (
     canonical_payload_hash,
+    file_sha256,
     logical_prediction_hash,
     publish_shadow_bundle,
     read_complete_manifest,
@@ -26,7 +27,7 @@ from ashare_quant.retraining.shadow.schemas import (
     RetrainedShadowResult,
 )
 from ashare_quant.retraining.shadow.validation import validate_retrained_shadow_eligibility
-from ashare_quant.utils.manifest import config_hash, current_git_info
+from ashare_quant.utils.manifest import atomic_write_json, config_hash, current_git_info
 
 type DataFrame = pd.DataFrame
 
@@ -148,10 +149,31 @@ class RetrainedChallengerShadowService:
             prediction_rows=len(predictions),
             qualification=qualification,
         )
-        publish_shadow_bundle(
+        published = publish_shadow_bundle(
             output_dir=output_dir,
             predictions=predictions,
             manifest_without_file_hash=manifest,
+        )
+        # Only the original successful publisher can witness availability. A retry
+        # of an old sidecar must never backdate or manufacture this receipt.
+        receipt = (
+            self.settings.paths.reports
+            / "shadow_publications"
+            / resolved_as_of
+            / f"{shadow_run_id}.json"
+        )
+        if receipt.exists():
+            raise DataValidationError("existing sidecar publication receipt")
+        atomic_write_json(
+            receipt,
+            {
+                "contract": "sidecar_publication_v1",
+                "as_of": resolved_as_of,
+                "shadow_run_id": shadow_run_id,
+                "published_at": datetime.now(UTC).isoformat(),
+                "manifest_sha256": file_sha256(output_dir / "manifest.json"),
+                "parquet_file_sha256": published["parquet_file_sha256"],
+            },
         )
         return RetrainedShadowResult(
             model_id,

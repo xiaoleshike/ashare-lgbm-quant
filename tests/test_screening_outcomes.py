@@ -35,7 +35,7 @@ def _policy(tmp_path, approved=True):
     return policy
 
 
-def outcome_fixture(tmp_path):
+def outcome_fixture(tmp_path, *, late=False):
     settings = fixture_settings(tmp_path, 5)
     paths = settings.paths
     day = "20240102"
@@ -58,6 +58,7 @@ def outcome_fixture(tmp_path):
     )
     frame["prediction_hash"] = logical_prediction_hash(frame)
     payload = dict(
+        execution_generated_at="2024-01-02T10:04:00+00:00",
         schema_version=1,
         artifact_name="shadow_prediction_bundle",
         production_run_id=run_id,
@@ -82,11 +83,20 @@ def outcome_fixture(tmp_path):
     )
     run_file = paths.runs / day / run_id / "manifest.json"
     run = json.loads(run_file.read_text())
+    run.update(shadow_run_id="shadow_fixture", production_run_id=run_id)
     run["stages"].append(
         dict(
             name="shadow_prediction",
+            start_time="2024-01-02T10:03:50+00:00",
+            end_time="2024-01-02T10:04:10+00:00",
             status="success",
             result=dict(
+                name="shadow_prediction",
+                status="success",
+                artifact_hashes={
+                    str(shadow_dir / name): file_sha256(shadow_dir / name)
+                    for name in ("predictions.parquet", "manifest.json")
+                },
                 artifact_paths=[
                     str(shadow_dir / name) for name in ("predictions.parquet", "manifest.json")
                 ],
@@ -94,6 +104,8 @@ def outcome_fixture(tmp_path):
             ),
         )
     )
+    if late:
+        run["end_time"] = run["stages"][-1]["end_time"] = "2024-01-03T01:30:00+00:00"
     atomic_write_json(run_file, run)
     seal_sources(tmp_path)
     batch = build_evidence(settings, day, run_id)
@@ -142,6 +154,15 @@ def test_policy_denied_before_any_read(tmp_path, monkeypatch):
         outcomes.require_evaluation(policy, "20240230", "20240301")
     with pytest.raises(DataValidationError, match="reversed"):
         outcomes.require_evaluation(policy, "20240301", "20240102")
+
+
+def test_screening_rejects_late_even_when_keys_and_labels_are_complete(tmp_path):
+    settings, batch, directory, policy = outcome_fixture(tmp_path, late=True)
+    assert (
+        json.loads((directory / "manifest.json").read_text())["shadow_timing"]["counts"]["LATE"] > 0
+    )
+    with pytest.raises(DataValidationError, match="Shadow timing"):
+        outcomes.load_outcomes(settings, batch, batch.exit_session, policy)
 
 
 def test_observation_service_preserves_unavailable_keys(tmp_path):

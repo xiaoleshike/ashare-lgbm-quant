@@ -77,6 +77,31 @@ def test_observation_maturity_and_manual_request_gate(tmp_path: Path) -> None:
         service.create_request(model_id=H10, as_of=AS_OF)
 
 
+@pytest.mark.parametrize("mode", ["legacy", "forged_counts", "unbound_batch"])
+def test_trigger_rejects_unverified_timing_even_with_new_file_hash(
+    tmp_path: Path, mode: str
+) -> None:
+    from ashare_quant.monitoring.performance_observation.timing import _summarize
+
+    service = retraining_fixture(tmp_path, h10_alpha=0.5)
+    parent = tmp_path / "reports/model_monitor" / AS_OF
+    path = parent / "performance/manifest.json"
+    payload = read_json(path)
+    records = payload.pop("shadow_timing")["records"]
+    if mode == "forged_counts":
+        records.pop()
+        payload["shadow_timing"] = _summarize(records)
+    elif mode == "unbound_batch":
+        records[0]["observation_as_of"] = "20260105"
+        payload["shadow_timing"] = _summarize(records)
+    atomic_write_json(path, payload)
+    manifest = read_json(parent / "manifest.json")
+    manifest["monitor_metric_file_hashes"]["performance_manifest"] = file_sha256(path)
+    atomic_write_json(parent / "manifest.json", manifest)
+    with pytest.raises(DataValidationError, match="timing|eligible Shadow sessions"):
+        service.evaluate(AS_OF)
+
+
 def test_hash_manifest_and_policy_changes_are_rejected(tmp_path: Path) -> None:
     service = retraining_fixture(tmp_path / "hash", h10_alpha=0.5)
     result = service.evaluate(AS_OF)
@@ -371,6 +396,7 @@ def build_monitor_fixture(
             "model_role": ["champion", "challenger_h10"],
             "horizon": [5, 10],
             "sessions": [70, h10_sessions],
+            "available_rows": [70, h10_sessions],
             "alpha_decay_ratio": [1.0, h10_alpha],
             "rolling_20_ic_mean": [0.1, h10_rolling],
             "rolling_60_ic_mean": [0.1, h10_rolling],
@@ -396,7 +422,13 @@ def build_monitor_fixture(
             "manifest_file_sha256": file_sha256(observation),
         }
     )
+    from tests.shadow_receipts import metric_receipts
+
+    days = pd.bdate_range("20250101", periods=max(70, h10_sessions)).strftime("%Y%m%d").tolist()
     performance_manifest = {
+        "shadow_timing": metric_receipts(
+            as_of, [(H5, 5, days[:70], 1), (H10, 10, days[:h10_sessions], 1)]
+        ),
         "schema_version": 1,
         "artifact_name": "performance_monitor",
         "as_of": as_of,

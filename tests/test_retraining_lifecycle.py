@@ -154,12 +154,19 @@ def test_stage_failure_blocks_downstream(
         assert (tmp_path / "models/challengers" / MODEL_ID / "manifest.json").is_file()
 
 
+@pytest.mark.parametrize("late", [False, True])
 def test_observation_threshold_excludes_other_origins_and_unavailable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late: bool
 ) -> None:
     service, _ = lifecycle_service(tmp_path, monkeypatch)
     first = service.run(REQUEST_ID)
     observation_fixture(tmp_path, sessions=3)
+    if late:
+        receipt = tmp_path / "reports/shadow_publications/20260701/shadow-run-1.json"
+        atomic_write_json(
+            receipt,
+            {**json.loads(receipt.read_text()), "published_at": "2026-07-02T09:30:00+08:00"},
+        )
     # Policy objects are frozen; use a direct tracker call with a small threshold.
     from ashare_quant.retraining.orchestration.stages import track_prospective_observations
 
@@ -174,6 +181,10 @@ def test_observation_threshold_excludes_other_origins_and_unavailable(
     )
 
     assert first.current_state == "OBSERVATION_PENDING"
+    if late:
+        assert progress.status == "OBSERVATION_ACCUMULATING"
+        assert progress.mature_sessions == 2
+        return
     assert progress.status == "OBSERVATION_SUFFICIENT"
     assert progress.mature_sessions == 3
 
@@ -887,17 +898,19 @@ class FakeShadow:
                 else f"retrained/{model_id}"
             )
         )
-        atomic_write_json(
-            output / "manifest.json",
-            {
-                "model_id": model_id,
-                "model_origin": "retrained_challenger",
-                "training_request_id": REQUEST_ID,
-                "training_run_id": "training-run-1",
-                "validation_run_id": "validation-run-1",
+        from tests.shadow_receipts import certify
+
+        row = observation_row(date, "retrained_challenger", "available", model_id)
+        if qualification:
+            row.update(
+                qualification_only=True, qualification_run_id=qualification.qualification_run_id
+            )
+        certify(
+            self.root / "reports",
+            pd.DataFrame([row]),
+            (),
+            metadata={
                 "access_policy": "prospective_production",
-                "production_run_id": "production-run-1",
-                "shadow_run_id": "shadow-run-1",
                 "generated_at": NOW.isoformat(),
                 "models": [{"model_id": model_id, "native_horizon": 10}],
                 "qualification_run_id": (
@@ -946,6 +959,8 @@ def lifecycle_input(service: RetrainingLifecycleOrchestrator) -> LifecycleInput:
 
 
 def observation_fixture(root: Path, *, sessions: int) -> None:
+    from tests.shadow_receipts import certify
+
     reports = root / "reports/performance_observation"
     for index in range(sessions):
         date = f"202607{index + 1:02d}"
@@ -963,7 +978,10 @@ def observation_fixture(root: Path, *, sessions: int) -> None:
             publish_observation_artifact,
         )
 
+        days = pd.date_range(date, periods=12).strftime("%Y%m%d").tolist()
+        rows = rows.assign(entry_date=days[1], exit_date=days[-1])
         manifest = {
+            **certify(root / "reports", rows.iloc[:2], days),
             "schema_version": 1,
             "artifact_name": "performance_observation",
             "observation_as_of": date,

@@ -37,19 +37,28 @@ class PerformanceMonitoringService:
         *,
         reports_root: Path,
         config_path: Path,
+        runs_root: Path | None = None,
     ) -> None:
         self.reports_root = reports_root
         self.config_path = config_path
+        self.runs_root = runs_root
 
     def build(self, as_of: str) -> PerformanceBuild:
         """Validate and aggregate in memory for standalone or core integration."""
 
         _validate_date(as_of)
-        sources = load_observation_sources(self.reports_root, as_of)
+        sources = load_observation_sources(self.reports_root, as_of, runs_root=self.runs_root)
+        eligible = sources.prospective
         metrics, details, warnings = aggregate_performance(
-            sources.observations,
+            eligible,
             sources.model_lineage,
         )
+        counts = sources.shadow_timing["counts"]
+        if len(eligible) != len(sources.observations):
+            warnings.append(
+                f"Shadow timing: LATE={counts['LATE']} UNVERIFIED={counts['UNVERIFIED']} "
+                "excluded from prospective evaluation"
+            )
         summary = build_performance_summary(
             as_of=as_of,
             metrics=metrics,
@@ -66,12 +75,10 @@ class PerformanceMonitoringService:
                 "feature_hash": str(row["feature_hash"]),
                 "universe_hash": str(row["universe_hash"]),
                 "observation_hash": logical_observation_hash(
-                    sources.observations.loc[
-                        sources.observations["model_id"].astype(str).eq(str(row["model_id"]))
-                        & sources.observations["model_origin"]
-                        .astype(str)
-                        .eq(str(row["model_origin"]))
-                        & pd.to_numeric(sources.observations["horizon"], errors="coerce").eq(
+                    eligible.loc[
+                        eligible["model_id"].astype(str).eq(str(row["model_id"]))
+                        & eligible["model_origin"].astype(str).eq(str(row["model_origin"]))
+                        & pd.to_numeric(eligible["horizon"], errors="coerce").eq(
                             int(row["horizon"])
                         )
                     ]
@@ -95,9 +102,12 @@ class PerformanceMonitoringService:
             "as_of": as_of,
             "source_observation_manifests": list(sources.source_manifests),
             "source_observation_hashes": sources.source_hashes,
+            "shadow_timing": sources.shadow_timing,
             "models": models,
             "row_counts": {
                 "observations": len(sources.observations),
+                "prospective_observations": len(eligible),
+                "prospective_available": int(eligible.label_status.eq("available").sum()),
                 "available_observations": int(
                     sources.observations["label_status"].astype(str).eq("available").sum()
                 ),
@@ -253,6 +263,7 @@ def _identity_hash(manifest: dict[str, Any]) -> str:
             "schema_version": manifest["schema_version"],
             "as_of": manifest["as_of"],
             "source_observation_hashes": manifest["source_observation_hashes"],
+            "shadow_timing": manifest["shadow_timing"]["timing_hash"],
             "models": manifest["models"],
             "config_hash": manifest["config_hash"],
             "git_commit": manifest["git_commit"],

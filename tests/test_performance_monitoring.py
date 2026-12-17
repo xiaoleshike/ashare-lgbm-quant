@@ -324,7 +324,16 @@ def performance_fixture(tmp_path: Path) -> PerformanceMonitoringService:
 
 
 def publish_source(output_dir: Path, rows: pd.DataFrame, as_of: str) -> None:
+    from tests.shadow_receipts import certify
+
+    days = pd.bdate_range("20240101", periods=31).strftime("%Y%m%d").tolist()
+    rows = rows.assign(
+        model_origin="research_challenger",
+        entry_date=rows.signal_date.map(dict(zip(days[:-1], days[1:], strict=True))),
+        exit_date=rows.signal_date.map(dict(zip(days[:-6], days[6:], strict=True))),
+    )
     manifest = {
+        **certify(output_dir.parents[1], rows, days),
         "schema_version": 1,
         "artifact_name": "performance_observation",
         "observation_as_of": as_of,

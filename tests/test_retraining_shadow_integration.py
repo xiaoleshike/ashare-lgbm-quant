@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.registry import RegisteredModel
 from ashare_quant.models.shadow.service import PREDICTION_COLUMNS
 from ashare_quant.models.shadow.storage import (
+    file_sha256,
     logical_prediction_hash,
     publish_shadow_bundle,
     read_complete_manifest,
@@ -37,10 +39,21 @@ def test_retrained_shadow_preserves_lineage_and_is_idempotent(
     service, context = shadow_service(tmp_path, monkeypatch)
 
     first = service.predict(MODEL_ID, as_of=AS_OF)
+    pin = (
+        service.settings.paths.reports
+        / "shadow_publications"
+        / AS_OF
+        / f"{first.shadow_run_id}.json"
+    )
+    original = pin.read_bytes()
     second = service.predict(MODEL_ID, as_of=AS_OF)
 
     assert first.idempotent is False
     assert second.idempotent is True
+    assert pin.read_bytes() == original
+    receipt = json.loads(original)
+    assert receipt["manifest_sha256"] == file_sha256(first.output_dir / "manifest.json")
+    assert receipt["parquet_file_sha256"] == file_sha256(first.output_dir / "predictions.parquet")
     manifest = read_complete_manifest(first.output_dir)
     assert manifest is not None
     assert manifest["model_origin"] == "retrained_challenger"

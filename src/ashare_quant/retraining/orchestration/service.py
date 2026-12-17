@@ -16,7 +16,7 @@ from ashare_quant.models.promotion.gate_rules import (
     load_promotion_gate_policy,
 )
 from ashare_quant.models.shadow.storage import canonical_payload_hash, file_sha256
-from ashare_quant.orchestration.lock import production_lock
+from ashare_quant.orchestration.lock import production_lock, production_runs_root
 from ashare_quant.retraining.configuration import RetrainingPolicy, load_retraining_policy
 from ashare_quant.retraining.execution import GovernedRetrainingExecutionService
 from ashare_quant.retraining.execution.schemas import CandidateRegistration, ExecutionResult
@@ -710,6 +710,7 @@ class RetrainingLifecycleOrchestrator:
         assert snapshot.summary.training_run_id is not None
         assert snapshot.summary.validation_run_id is not None
         progress = track_prospective_observations(
+            runs_root=production_runs_root(self.settings.paths.paper_trading),
             reports_root=self.settings.paths.reports,
             model_id=snapshot.summary.model_id,
             horizon=snapshot.summary.horizon,

@@ -178,10 +178,58 @@ required keys. The v2 reader repeats the check against its own frozen Universe
 using calendar-derived dates, so changes to live inputs cannot repair a sealed
 batch. Investigate any incompatible historical batch without rewriting it.
 
-Universe coverage does not establish when a prediction was available. Compare
-the original Shadow publication time to the intended entry session independently.
-Do not count a retrospective prediction as prospective evidence merely because
-a production invocation succeeded or its signal date precedes entry.
+### Shadow publication timing and historical isolation
+
+Universe coverage does not establish when a prediction was available.
+`shadow_timing_v1` classifies a complete signal/model/horizon population,
+independently of security returns and label availability. The deadline is **09:30
+Asia/Shanghai on the next exchange session** (the verified entry date), not
+midnight, the next weekday, label maturity or the observation job's start time.
+
+| Classification | Evidence | Prospective use |
+| --- | --- | --- |
+| `ON_TIME` | Original publication confirmed strictly before the deadline | Eligible; maturity and label checks still apply |
+| `LATE` | Confirmed at or after the deadline, including exactly 09:30 | Retrospective diagnostics only |
+| `UNVERIFIED` | Insufficient publication or session evidence | No credit; investigate separately |
+
+A Friday job completed on Saturday, or before the next session opens after
+a holiday, can qualify. A powered-off host can lead to an on-time catch-up or
+a late first publication. A subsequent rerun cannot move the original timestamp.
+This is an availability check, not proof that an order could have been filled.
+
+For the base bundle use the original successful production run's
+`shadow_prediction` stage end (a conservative upper bound), not the Champion
+`generated_at`, the Shadow generation start, file mtime or a replacement
+summary. Check the execution clock, stage chronology, run identity, both
+publication hashes and the matching closed-loop receipt where present.
+Retrained and qualification sidecars instead need their own post-publication
+`reports/shadow_publications/<signal_date>/<shadow_run_id>.json` bound to
+both files. A retry cannot issue a missing receipt. Publication lineage checks
+above remain mandatory. Contradictory evidence blocks consumption; a missing
+time witness on an otherwise readable legacy batch never implies it was on time.
+
+The original observations, keys, unavailable reasons and backlog accounting
+remain intact. Do not edit or republish an old date. New observation manifests
+seal the batch's `shadow_timing` records; cumulative `metrics.json` seals the
+history projection and the observation manifest binds its `timing_hash`.
+New manual v1 batches include the bounded session sequence under the existing
+calendar hash. Without that sequence legacy v1 rows cannot prove the cutoff.
+The v2 reader uses its own frozen session evidence. The formal monitor derives
+the classification again from sources, including pre-contract history. Its
+manifest reports `shadow_timing.counts`, `available`, individual group records,
+and raw versus `prospective_observations` and `prospective_available` row counts.
+For incident review reconcile all three counts to the raw total, then compare
+each record's source, deadline and publication time; never filter by returns.
+
+Only eligible observations feed cumulative and monitoring performance metrics.
+Retraining and operational qualification check the relevant sidecar timing;
+screening needs an eligible matching H5 source. Retraining triggers and promotion
+require timing-backed performance evidence, not a legacy aggregate or a global
+session count. Existing historical reports are not restated, and a successful
+old publication does not establish prospective eligibility. Missing evidence
+requires separate review, not replay to manufacture an earlier timestamp.
+
+### Observation coverage and monitoring
 
 Formal performance monitoring accepts v1 and v2 together, ordered by observation
 date through the requested cutoff. For v2 it verifies the sealed source inventory,

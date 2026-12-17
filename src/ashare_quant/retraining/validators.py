@@ -11,6 +11,7 @@ import pandas as pd
 
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.shadow.storage import canonical_payload_hash, file_sha256
+from ashare_quant.monitoring.performance_observation.timing import verified_sessions
 from ashare_quant.retraining.schemas import EvidenceReference, RetrainingEvidence
 
 
@@ -50,7 +51,18 @@ def validate_monitoring_bundle(
     if file_sha256(paths["performance_metrics"]) != performance_manifest.get("metrics_file_sha256"):
         raise DataValidationError("performance metrics hash mismatch")
     _validate_performance_rows(performance_metrics, performance_manifest)
-    _validate_observation_lineage(reports_root, as_of, performance_manifest)
+    sessions = _validate_observation_lineage(reports_root, as_of, performance_manifest)
+    if not performance_metrics.empty:
+        for row in performance_metrics.to_dict("records"):
+            days = sessions.get((row["model_id"], row["horizon"]))
+            if (
+                days is None
+                or row["sessions"] != len(days)
+                or row.get("available_rows") != sum(days.values())
+            ):
+                raise DataValidationError(
+                    "performance metrics differ from eligible Shadow sessions"
+                )
 
     _identity(alerts_manifest, "alert_engine", as_of, "alerts manifest")
     if alerts_manifest.get("status") != "success":
@@ -143,10 +155,18 @@ def _validate_observation_lineage(
     reports_root: Path,
     as_of: str,
     manifest: dict[str, Any],
-) -> None:
+) -> dict[tuple[str, int], dict[str, int]]:
     hashes = manifest.get("source_observation_hashes")
     if not isinstance(hashes, dict):
         raise DataValidationError("performance manifest lacks observation source hashes")
+    by_batch: dict[str, list[dict[str, Any]]] = {}
+    sessions = {}
+    if "shadow_timing" in manifest or manifest["row_counts"]["model_horizon_metrics"]:
+        sessions = verified_sessions(manifest.get("shadow_timing"), as_of)
+        for record in manifest["shadow_timing"]["records"]:
+            by_batch.setdefault(record["observation_as_of"], []).append(record)
+        if by_batch.keys() - hashes.keys():
+            raise DataValidationError("unbound observation timing batch")
     for date, expected in sorted(hashes.items()):
         if not isinstance(date, str) or date > as_of:
             raise DataValidationError("performance manifest contains future observation source")
@@ -170,6 +190,11 @@ def _validate_observation_lineage(
         )
         if actual != expected:
             raise DataValidationError("performance observation source hash mismatch")
+        if "shadow_timing" in payload and payload["shadow_timing"].get("records") != by_batch.get(
+            date, []
+        ):
+            raise DataValidationError("performance timing differs from observation evidence")
+    return sessions
 
 
 def _validate_drift_reference(reports_root: Path, health: dict[str, Any]) -> None:

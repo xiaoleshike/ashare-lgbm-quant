@@ -122,7 +122,19 @@ def test_observation_identity_schema_metrics_and_maturity_boundary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, sessions, _ = observation_fixture(tmp_path, monkeypatch)
+    from tests.shadow_receipts import certify
+
+    from ashare_quant.monitoring.performance_observation import service as producer
+
+    service, sessions, shadow = observation_fixture(tmp_path, monkeypatch)
+    _, manifests, _ = producer.load_shadow_sources()
+    rows = shadow.assign(signal_date=SIGNAL_DATE, model_origin="research_challenger")
+    proof = certify(service.reports_root, rows, sessions)
+    monkeypatch.setattr(
+        producer,
+        "load_shadow_sources",
+        lambda **kw: (shadow, manifests, proof["shadow_prediction_hashes"]),
+    )
 
     result = service.run(sessions[61])
 

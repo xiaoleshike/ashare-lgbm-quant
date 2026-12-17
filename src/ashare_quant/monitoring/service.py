@@ -31,6 +31,7 @@ from ashare_quant.monitoring.portfolio import build_portfolio_metrics
 from ashare_quant.monitoring.reporting import build_monitor_summary, render_monitor_report
 from ashare_quant.monitoring.schemas import MonitoringResult
 from ashare_quant.monitoring.validation import validate_monitoring_sources
+from ashare_quant.orchestration.lock import production_runs_root
 from ashare_quant.utils.manifest import atomic_write_json, config_hash, current_git_info
 
 
@@ -55,6 +56,7 @@ class MonitoringService:
         self.paper_root = paper_root or settings.paths.paper_trading
         self.performance_service = performance_service or PerformanceMonitoringService(
             reports_root=self.reports_root,
+            runs_root=production_runs_root(settings.paths.paper_trading),
             config_path=config_path,
         )
         self.alert_service = alert_service or AlertService(

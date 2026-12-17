@@ -405,7 +405,18 @@ def monitoring_fixture(
         },
         columns=list(OBSERVATION_COLUMNS),
     )
+    from tests.shadow_receipts import certify
+
     observation_manifest = {
+        **(
+            certify(
+                reports,
+                observation.assign(model_origin="champion"),
+                pd.bdate_range("20231220", "20231228").strftime("%Y%m%d").tolist(),
+            )
+            if observation_date == AS_OF
+            else {}
+        ),
         "schema_version": 1,
         "artifact_name": "performance_observation",
         "observation_as_of": observation_date,

@@ -3603,6 +3603,7 @@ def run_monitor_command(args: argparse.Namespace) -> int:
     configure_logging(settings.logging.level, settings.logging.json_logs)
     if args.monitor_command == "observe":
         observation_service = PerformanceObservationService(
+            runs_root=production_runs_root(settings.paths.paper_trading),
             raw_root=settings.paths.parquet_store,
             processed_root=settings.paths.processed_data,
             reports_root=settings.paths.reports,
@@ -3627,6 +3628,7 @@ def run_monitor_command(args: argparse.Namespace) -> int:
         "performance-validate",
     }:
         performance_service = PerformanceMonitoringService(
+            runs_root=production_runs_root(settings.paths.paper_trading),
             reports_root=settings.paths.reports,
             config_path=Path(effective_config_path(args.config)),
         )

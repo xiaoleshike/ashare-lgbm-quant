@@ -32,6 +32,7 @@ from ashare_quant.monitoring.performance_observation.schemas import (
     OBSERVATION_COLUMNS,
     OBSERVATION_KEY,
 )
+from ashare_quant.monitoring.performance_observation.timing import TimingLedger
 from ashare_quant.utils.manifest import atomic_write_json
 
 type DataFrame = pd.DataFrame
@@ -55,6 +56,10 @@ def observation_source_identity(manifest: dict[str, Any]) -> str:
     )
     if manifest["schema_version"] == 2:
         base = canonical_payload_hash([base, manifest["label_generation"], manifest["coverage"]])
+    if "shadow_timing" in manifest:
+        base = canonical_payload_hash(
+            [base, manifest["shadow_timing"], manifest["metrics_summary"]]
+        )
     if "lineage_contract" not in manifest:
         return base
     return canonical_payload_hash(
@@ -303,6 +308,7 @@ def load_observation_history(
     before_or_on: str,
     exclude_date: str | None = None,
     lineage: Lineage | None = None,
+    timing: TimingLedger | None = None,
 ) -> tuple[DataFrame, dict[str, str]]:
     """Load prior immutable batches and reject duplicate append-only identities."""
 
@@ -319,6 +325,8 @@ def load_observation_history(
         frame, manifest = artifact
         if manifest.get("observation_as_of") != directory.name:
             raise DataValidationError("observation history cutoff mismatch")
+        if timing is not None:
+            timing.audit(frame, manifest, complete_history=True)
         frames.append(frame)
         hashes[directory.name] = str(manifest["observation_hash"])
     if not frames:

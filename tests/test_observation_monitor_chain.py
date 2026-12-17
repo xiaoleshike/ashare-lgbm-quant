@@ -6,6 +6,7 @@ from copy import deepcopy
 import pandas as pd
 import pytest
 from tests import test_monitoring
+from tests.shadow_receipts import receipt
 from tests.test_performance_observation import automatic_observation_fixture
 
 from ashare_quant.data.exceptions import DataValidationError
@@ -27,7 +28,7 @@ from ashare_quant.monitoring.performance_observation.storage import (
 from ashare_quant.utils.manifest import atomic_write_json
 
 
-def _chain(tmp_path, monkeypatch, *, days=2):
+def _chain(tmp_path, monkeypatch, *, days=2, late=False, first_at=None):
     service, sessions, template = automatic_observation_fixture(tmp_path, monkeypatch)
     _, manifests, _ = observation.load_shadow_sources()
     monkeypatch.setattr(observation, "load_shadow_sources", validation.load_shadow_sources)
@@ -49,12 +50,20 @@ def _chain(tmp_path, monkeypatch, *, days=2):
             universe_hash=universe,
         )
         rows["prediction_hash"] = logical_prediction_hash(rows)
+        at = (
+            sessions[1] + "T01:30:00+00:00"
+            if late and day == sessions[0]
+            else day + "T12:00:00+00:00"
+        )
+        if day == sessions[0] and first_at:
+            at = first_at
         publish_shadow_bundle(
             output_dir=service.reports_root / "shadow_predictions" / day,
             predictions=rows,
             manifest_without_file_hash={
                 **manifests[0],
                 "source_signal_date": day,
+                "execution_generated_at": at,
                 "production_run_id": "run-" + day,
                 "shadow_run_id": "shadow-" + day,
                 "prediction_rows": len(rows),
@@ -62,6 +71,7 @@ def _chain(tmp_path, monkeypatch, *, days=2):
                 "universe_hash": universe,
             },
         )
+        receipt(service.reports_root, day, at=at)
     return service, sessions
 
 
@@ -100,6 +110,8 @@ def test_automatic_batch_reaches_formal_monitor_with_legacy_history(tmp_path, mo
     output = monitor.run(dates[8]).output_dir
     manifest = json.loads((output / "performance/manifest.json").read_text())
     assert manifest["row_counts"]["observations"] == 14
+    assert manifest["row_counts"]["prospective_observations"] == 12
+    assert manifest["shadow_timing"]["counts"]["UNVERIFIED"] == 2
     assert len(manifest["source_observation_hashes"]) == 3
     assert all(p.read_bytes() == value for p, value in previous.items())
 
@@ -159,6 +171,7 @@ def test_original_v2_lineage_is_local_to_each_batch(tmp_path, monkeypatch):
         # Reproduce the pre-extension, one-Universe-per-batch v2 serialization.
         m = json.loads(result.manifest_path.read_text())
         del m["lineage_contract"]
+        del m["shadow_timing"]
         for model in m["model_lineage"]:
             (signal,) = model.pop("signals").values()
             model["universe_hash"] = signal["universe_hash"]

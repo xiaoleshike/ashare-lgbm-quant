@@ -296,8 +296,9 @@ def test_full_fixture_qualification_is_explicit_and_isolated(
     assert not (tmp_path / f"reports/shadow_predictions/{AS_OF}/retrained/{MODEL_ID}").exists()
 
 
+@pytest.mark.parametrize("late", [False, True])
 def test_observation_qualification_accepts_only_exact_manifest_valid_lineage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late: bool
 ) -> None:
     service, _, _ = qualification_service(
         tmp_path, monkeypatch, real_training=True, real_shadow=True
@@ -324,18 +325,53 @@ def test_observation_qualification_accepts_only_exact_manifest_valid_lineage(
     unrelated = {**exact, "observation_id": "unrelated", "ts_code": "000002.SZ"}
     unrelated["qualification_run_id"] = "qualification_other"
     observations = pd.DataFrame([exact, unrelated])
+    from ashare_quant.models.shadow.storage import canonical_payload_hash
+
+    days = pd.date_range(AS_OF, periods=12).strftime("%Y%m%d").tolist()
+    observations = observations.assign(entry_date=days[1], exit_date=days[-1])
+    source = f"{AS_OF}:qualification:{started.qualification_run_id}:{MODEL_ID}"
+    path = (
+        tmp_path / "reports/shadow_predictions" / Path(*source.split(":")) / "predictions.parquet"
+    )
+    proof = dict(
+        timing_sessions=days,
+        calendar_hash=canonical_payload_hash(days),
+        shadow_prediction_hashes={source: file_sha256(path)},
+    )
+    if late:
+        receipt = (
+            tmp_path / f"reports/shadow_publications/{AS_OF}/{snapshot.summary.shadow_run_id}.json"
+        )
+        atomic_write_json(
+            receipt,
+            {**json.loads(receipt.read_text()), "published_at": days[1] + "T09:30:00+08:00"},
+        )
     output = tmp_path / f"reports/performance_observation/{AS_OF}"
     publish_observation_artifact(
         output_dir=output,
         observations=observations,
         metrics={},
         manifest={
+            **proof,
+            "observation_as_of": AS_OF,
+            "access_policy": "prospective_production",
+            "contracts": dict(
+                historical_predictions_used=False,
+                inference_called=False,
+                backtest_called=False,
+                paper_trading_called=False,
+                registry_modified=False,
+                labels_used_only_after_maturity=True,
+            ),
             "schema_version": 1,
             "artifact_name": "performance_observation",
             "observation_hash": logical_observation_hash(observations),
         },
     )
 
+    if late:
+        assert service._matching_observations(snapshot) == (0, [], {})
+        return
     result = service.advance(started.qualification_run_id, target="observation")
 
     assert result.state == "QUALIFIED"

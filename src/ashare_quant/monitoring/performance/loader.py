@@ -19,9 +19,12 @@ from ashare_quant.monitoring.performance_observation.storage import (
     normalize_observation_lineage,
     read_observation_artifact,
 )
+from ashare_quant.monitoring.performance_observation.timing import TimingLedger
 
 
-def load_observation_sources(reports_root: Path, as_of: str) -> ObservationSources:
+def load_observation_sources(
+    reports_root: Path, as_of: str, *, runs_root: Path | None = None
+) -> ObservationSources:
     """Load complete observation batches through as-of and validate all lineage."""
 
     root = reports_root / "performance_observation"
@@ -32,6 +35,7 @@ def load_observation_sources(reports_root: Path, as_of: str) -> ObservationSourc
     source_hashes: dict[str, str] = {}
     model_lineage: dict[str, dict[str, Any]] = {}
     history_hashes: dict[str, str] = {}
+    timing = TimingLedger(reports_root, runs_root)
     directories = sorted(path for path in root.iterdir() if path.is_dir() and path.name <= as_of)
     if not directories:
         raise DataValidationError(f"no performance observations exist through {as_of}")
@@ -43,6 +47,7 @@ def load_observation_sources(reports_root: Path, as_of: str) -> ObservationSourc
             raise DataValidationError(f"incomplete performance observation artifact: {directory}")
         frame, manifest = artifact
         validate_source_manifest(manifest, directory.name)
+        timing.audit(frame, manifest, complete_history=True)
         metrics_path = directory / "metrics.json"
         if file_sha256(metrics_path) != manifest.get("metrics_file_sha256"):
             raise DataValidationError("performance observation metrics hash mismatch")
@@ -62,6 +67,8 @@ def load_observation_sources(reports_root: Path, as_of: str) -> ObservationSourc
     ).reset_index(drop=True)
     return ObservationSources(
         observations=ordered,
+        prospective=timing.eligible(ordered),
+        shadow_timing=timing.summary(),
         source_manifests=tuple(manifests),
         source_hashes=source_hashes,
         model_lineage=model_lineage,

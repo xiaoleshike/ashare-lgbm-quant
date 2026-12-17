@@ -52,6 +52,7 @@ from ashare_quant.monitoring.performance_observation.storage import (
     read_observation_artifact,
     source_content_hash,
 )
+from ashare_quant.monitoring.performance_observation.timing import TimingLedger
 from ashare_quant.monitoring.performance_observation.validation import (
     load_shadow_sources,
     normalize_shadow_lineage,
@@ -91,6 +92,7 @@ class PerformanceObservationService:
 
         _validate_date(observation_as_of)
         destination = self.reports_root / "performance_observation" / observation_as_of
+        timing = TimingLedger(self.reports_root, self.runs_root)
         if self.label_settings is not None:
             existing = read_observation_artifact(destination)
             if existing is not None:
@@ -99,6 +101,7 @@ class PerformanceObservationService:
                     raise DataValidationError("legacy observation date cannot be upgraded in place")
                 if manifest.get("config_hash") != config_hash(self.config_path):
                     raise DataValidationError("observation configuration changed")
+                timing.audit(rows, manifest)
                 return PerformanceObservationResult(
                     observation_as_of,
                     len(rows),
@@ -135,6 +138,7 @@ class PerformanceObservationService:
         history, history_hashes = load_observation_history(
             output_root,
             lineage=lineage,
+            timing=timing,
             before_or_on=observation_as_of,
             exclude_date=observation_as_of,
         )
@@ -195,13 +199,11 @@ class PerformanceObservationService:
             .reset_index(drop=True)
         )
         combined = pd.concat([history, new_rows], ignore_index=True)
-        metrics = build_performance_metrics(combined)
         observation_hash = logical_observation_hash(new_rows)
         manifest = self._manifest(
             observation_as_of=observation_as_of,
             observations=new_rows,
             observation_hash=observation_hash,
-            metrics=metrics,
             shadow_manifests=shadow_manifests,
             model_lineage=model_lineage,
             shadow_hashes=shadow_hashes,
@@ -228,11 +230,24 @@ class PerformanceObservationService:
                 "available_rows": int(new_rows.label_status.eq("available").sum()),
                 "reason_counts": new_rows.label_status.value_counts().to_dict(),
             }
+        else:
+            manifest["timing_sessions"] = list(maturity_sessions)
         merge_model_lineage(lineage, manifest, new_rows)
+        manifest["shadow_timing"] = timing.audit(new_rows, manifest)
+        metrics = build_performance_metrics(timing.eligible(combined))
+        metrics["shadow_timing"] = timing.summary()
+        manifest["metrics_summary"] = {
+            "available_rows": metrics["available_rows"],
+            "model_horizon_groups": len(metrics["models"]),
+            "timing_hash": metrics["shadow_timing"]["timing_hash"],
+        }
         manifest["source_identity_hash"] = observation_source_identity(manifest)
         existing = read_observation_artifact(output_dir)
         if existing is not None:
             existing_rows, existing_manifest = existing
+            if "shadow_timing" not in existing_manifest:
+                manifest.pop("shadow_timing")
+                manifest["source_identity_hash"] = observation_source_identity(manifest)
             # Legacy manual batches did not sign the daily lineage extension.
             if "lineage_contract" not in existing_manifest:
                 manifest["source_identity_hash"] = observation_source_identity(
@@ -308,7 +323,6 @@ class PerformanceObservationService:
         observation_as_of: str,
         observations: DataFrame,
         observation_hash: str,
-        metrics: dict[str, Any],
         shadow_manifests: list[dict[str, Any]],
         model_lineage: list[dict[str, Any]],
         shadow_hashes: dict[str, str],
@@ -366,10 +380,6 @@ class PerformanceObservationService:
             "label_hash": source_identity["label_hash"],
             "label_manifest_identity": label_manifest_identity,
             "calendar_hash": source_identity["calendar_hash"],
-            "metrics_summary": {
-                "available_rows": metrics["available_rows"],
-                "model_horizon_groups": len(metrics["models"]),
-            },
             "git_commit": git["commit"],
             "git_dirty": git["dirty"],
             "config_hash": config_hash(self.config_path),

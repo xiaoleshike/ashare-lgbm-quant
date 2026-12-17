@@ -39,11 +39,13 @@ from ashare_quant.monitoring.performance_observation.maturity import (
 from ashare_quant.monitoring.performance_observation.schemas import OBSERVATION_COLUMNS
 from ashare_quant.monitoring.performance_observation.service import _join_labels, _label_hash
 from ashare_quant.monitoring.performance_observation.storage import read_observation_artifact
+from ashare_quant.monitoring.performance_observation.timing import TimingLedger
 from ashare_quant.monitoring.performance_observation.validation import (
     _validate_shadow_manifest,
     _validate_shadow_rows,
     normalize_shadow_lineage,
 )
+from ashare_quant.orchestration.lock import production_runs_root
 
 from .evidence import Evidence
 
@@ -199,6 +201,18 @@ def _load(settings: AppSettings, batch: Evidence, cutoff: str) -> dict[str, Reco
     lineage = {m["model_id"]: m for m in manifest["model_lineage"]}
     _require(len(lineage) == len(manifest["model_lineage"]), "duplicate model lineage")
     validate_model_lineage(frame, lineage)
+    timing = TimingLedger(root, production_runs_root(settings.paths.paper_trading))
+    timing.audit(frame, manifest)
+    _require(
+        any(
+            rec["signal_date"] == batch.as_of
+            and rec["model_id"] == batch.model_id
+            and rec["horizon"] == 5
+            and rec["status"] == "ON_TIME"
+            for rec in timing.records
+        ),
+        "Shadow timing",
+    )
     _require(bool(frame["observation_as_of"].eq(cutoff).all()), "observation date")
     calendar = ParquetDataStore(settings.paths.parquet_store).read_dataset(
         get_dataset_spec("trade_cal"), end_date=cutoff

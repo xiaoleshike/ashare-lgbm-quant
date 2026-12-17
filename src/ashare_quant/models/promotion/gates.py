@@ -23,6 +23,7 @@ from ashare_quant.models.promotion.storage import PromotionBundle, PromotionStor
 from ashare_quant.models.promotion.validation import validate_bundle
 from ashare_quant.models.registry import ModelRegistry
 from ashare_quant.models.shadow.storage import canonical_payload_hash, file_sha256
+from ashare_quant.monitoring.performance_observation.timing import verified_sessions
 from ashare_quant.utils.manifest import utc_now_iso
 
 
@@ -403,9 +404,39 @@ class PromotionGateEngine:
                 ),
             )
         metrics = _load_json(metrics_path)
+        try:
+            timing = metrics["shadow_timing"]
+            sessions = verified_sessions(timing, manifest["observation_as_of"])
+            if manifest.get("metrics_summary", {}).get("timing_hash") != timing["timing_hash"]:
+                raise DataValidationError("missing or changed observation timing evidence")
+            candidate = bundle.request.candidate.model_id
+            horizon = bundle.contract.horizon
+            days = sessions.get((candidate, horizon), {})
+            daily = [
+                row
+                for row in metrics["daily"]
+                if row["model_id"] == candidate and row["horizon"] == horizon
+            ]
+            if (
+                len(daily) != len(days)
+                or {row["signal_date"]: row["observations"] for row in daily} != days
+                or metrics.get("mature_sessions", len(days)) != len(days)
+            ):
+                raise DataValidationError(
+                    "candidate daily metrics differ from eligible Shadow sessions"
+                )
+        except (DataValidationError, KeyError, TypeError, AttributeError) as exc:
+            return (
+                _check(
+                    "prospective_shadow_timing",
+                    "FAIL",
+                    f"unverified Shadow timing: {exc}",
+                    source.sha256,
+                ),
+            )
         return performance_checks(
-            manifest=manifest,
-            metrics=metrics,
+            manifest={**manifest, "available_rows": sum(days.values())},
+            metrics={**metrics, "mature_sessions": len(days)},
             candidate_model_id=bundle.request.candidate.model_id,
             evidence_hash=source.sha256,
             policy=self.policy,
