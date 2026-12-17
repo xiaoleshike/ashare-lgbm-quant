@@ -6,7 +6,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
 from ashare_quant.config.settings import AppSettings
@@ -15,7 +14,21 @@ from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.storage import ParquetDataStore
 from ashare_quant.labels.storage import LabelStore
 from ashare_quant.models.shadow.storage import canonical_payload_hash
-from ashare_quant.monitoring.performance_observation.label_inputs import build_mature_labels
+from ashare_quant.monitoring.performance_observation.label_inputs import (
+    _join_labels as _join_labels,
+)
+from ashare_quant.monitoring.performance_observation.label_inputs import (
+    _label_hash as _label_hash,
+)
+from ashare_quant.monitoring.performance_observation.label_inputs import (
+    build_mature_labels,
+)
+from ashare_quant.monitoring.performance_observation.lineage import (
+    LINEAGE_CONTRACT,
+    Lineage,
+    build_model_lineage,
+    merge_model_lineage,
+)
 from ashare_quant.monitoring.performance_observation.maturity import (
     maturity_dates,
     open_sessions,
@@ -34,6 +47,7 @@ from ashare_quant.monitoring.performance_observation.storage import (
     load_observation_history,
     logical_observation_hash,
     observation_content_hash,
+    observation_source_identity,
     publish_observation_artifact,
     read_observation_artifact,
     source_content_hash,
@@ -117,11 +131,19 @@ class PerformanceObservationService:
 
         output_root = self.reports_root / "performance_observation"
         output_dir = output_root / observation_as_of
+        lineage: Lineage = {}
         history, history_hashes = load_observation_history(
             output_root,
+            lineage=lineage,
             before_or_on=observation_as_of,
             exclude_date=observation_as_of,
         )
+        for model in lineage.values():
+            for signal in model["signals"].values():
+                if "source_key" in signal and (
+                    shadow_hashes.get(signal["source_key"]) != signal["source_sha256"]
+                ):
+                    raise DataValidationError("previously observed shadow source changed")
         candidates = _expand_horizons(shadow)
         candidates = _attach_maturity(
             candidates,
@@ -153,6 +175,7 @@ class PerformanceObservationService:
             for manifest in shadow_manifests
             if str(manifest.get("source_signal_date")) in mature_signal_dates
         ]
+        model_lineage = build_model_lineage(shadow, shadow_manifests, shadow_hashes)
         source_frames: dict[str, DataFrame] | None = None
         if self.label_settings is None:
             labels = self._load_labels(candidates)
@@ -180,6 +203,7 @@ class PerformanceObservationService:
             observation_hash=observation_hash,
             metrics=metrics,
             shadow_manifests=shadow_manifests,
+            model_lineage=model_lineage,
             shadow_hashes=shadow_hashes,
             history_hashes=history_hashes,
             calendar=maturity_sessions,
@@ -204,16 +228,16 @@ class PerformanceObservationService:
                 "available_rows": int(new_rows.label_status.eq("available").sum()),
                 "reason_counts": new_rows.label_status.value_counts().to_dict(),
             }
-            manifest["source_identity_hash"] = canonical_payload_hash(
-                [
-                    manifest["source_identity_hash"],
-                    manifest["label_generation"],
-                    manifest["coverage"],
-                ]
-            )
+        merge_model_lineage(lineage, manifest, new_rows)
+        manifest["source_identity_hash"] = observation_source_identity(manifest)
         existing = read_observation_artifact(output_dir)
         if existing is not None:
             existing_rows, existing_manifest = existing
+            # Legacy manual batches did not sign the daily lineage extension.
+            if "lineage_contract" not in existing_manifest:
+                manifest["source_identity_hash"] = observation_source_identity(
+                    {k: v for k, v in manifest.items() if k != "lineage_contract"}
+                )
             if (
                 existing_manifest.get("observation_hash") != observation_hash
                 or existing_manifest.get("source_identity_hash") != manifest["source_identity_hash"]
@@ -286,6 +310,7 @@ class PerformanceObservationService:
         observation_hash: str,
         metrics: dict[str, Any],
         shadow_manifests: list[dict[str, Any]],
+        model_lineage: list[dict[str, Any]],
         shadow_hashes: dict[str, str],
         history_hashes: dict[str, str],
         calendar: tuple[str, ...],
@@ -317,11 +342,11 @@ class PerformanceObservationService:
             "artifact_name": "performance_observation",
             "observation_as_of": observation_as_of,
             "observation_hash": observation_hash,
-            "source_identity_hash": canonical_payload_hash(source_identity),
             "row_count": len(observations),
             "available_rows": int(observations["label_status"].eq("available").sum()),
             "model_ids": sorted(observations["model_id"].astype(str).unique()),
-            "model_lineage": _model_lineage(shadow_manifests),
+            "lineage_contract": LINEAGE_CONTRACT,
+            "model_lineage": model_lineage,
             "horizons": sorted(
                 pd.to_numeric(observations["horizon"], errors="coerce")
                 .dropna()
@@ -359,49 +384,6 @@ class PerformanceObservationService:
                 "registry_modified": False,
             },
         }
-
-
-def _model_lineage(shadow_manifests: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Preserve model identity without requiring downstream shadow-artifact reads."""
-
-    lineage: dict[str, dict[str, Any]] = {}
-    for manifest in shadow_manifests:
-        models = manifest.get("models")
-        if not isinstance(models, list):
-            continue
-        for raw in models:
-            if not isinstance(raw, dict):
-                continue
-            model_id = str(raw.get("model_id", ""))
-            if not model_id:
-                continue
-            record = {
-                "model_id": model_id,
-                "model_role": str(raw.get("model_role", "")),
-                "model_origin": str(
-                    raw.get("model_origin")
-                    or (
-                        "champion" if raw.get("model_role") == "champion" else "research_challenger"
-                    )
-                ),
-                "feature_hash": str(raw.get("feature_hash") or manifest.get("feature_hash") or ""),
-                "universe_hash": str(
-                    raw.get("universe_hash") or manifest.get("universe_hash") or ""
-                ),
-                "source_models": sorted(str(value) for value in raw.get("source_models", [])),
-                "fusion_method": raw.get("fusion_method"),
-                "parent_model_id": str(raw.get("parent_model_id", "")),
-                "training_request_id": str(raw.get("training_request_id", "")),
-                "training_run_id": str(raw.get("training_run_id", "")),
-                "validation_run_id": str(raw.get("validation_run_id", "")),
-                "qualification_run_id": str(raw.get("qualification_run_id", "")),
-                "qualification_only": bool(raw.get("qualification_only", False)),
-            }
-            previous = lineage.get(model_id)
-            if previous is not None and previous != record:
-                raise DataValidationError(f"shadow model lineage changed: {model_id}")
-            lineage[model_id] = record
-    return [lineage[key] for key in sorted(lineage)]
 
 
 def _expand_horizons(shadow: DataFrame) -> DataFrame:
@@ -456,77 +438,6 @@ def _attach_maturity(
     return pd.DataFrame.from_records(records)
 
 
-def _join_labels(
-    candidates: DataFrame,
-    labels: DataFrame,
-    observation_as_of: str,
-) -> DataFrame:
-    if candidates.empty:
-        return pd.DataFrame(columns=list(OBSERVATION_COLUMNS))
-    selected_labels = labels.loc[
-        :,
-        [
-            "trade_date",
-            "ts_code",
-            "horizon",
-            "entry_date",
-            "exit_date",
-            "future_excess_ret",
-            "is_label_available",
-            "label_unavailable_reason",
-        ],
-    ].copy()
-    selected_labels = selected_labels.rename(columns={"trade_date": "signal_date"})
-    for column in ("signal_date", "ts_code", "entry_date", "exit_date"):
-        selected_labels[column] = selected_labels[column].astype(str)
-    selected_labels["horizon"] = pd.to_numeric(selected_labels["horizon"], errors="raise").astype(
-        int
-    )
-    if selected_labels.duplicated(["signal_date", "ts_code", "horizon"]).any():
-        raise DataValidationError("labels_forward contains duplicate observation keys")
-    merged = candidates.merge(
-        selected_labels,
-        on=["signal_date", "ts_code", "horizon"],
-        how="left",
-        validate="many_to_one",
-        indicator=True,
-    )
-    if merged["_merge"].ne("both").any():
-        missing = int(merged["_merge"].ne("both").sum())
-        raise DataValidationError(f"mature prospective labels are missing; rows={missing}")
-    if (
-        merged["entry_date"].ne(merged["expected_entry_date"])
-        | merged["exit_date"].ne(merged["expected_exit_date"])
-    ).any():
-        raise DataValidationError("label entry/exit dates violate trade_cal maturity contract")
-    available = merged["is_label_available"].fillna(False).astype(bool)
-    returns = pd.to_numeric(merged["future_excess_ret"], errors="coerce")
-    if not np.isfinite(returns.loc[available].to_numpy(dtype=float)).all():
-        raise DataValidationError(
-            "available mature labels contain null or non-finite future_excess_ret"
-        )
-    if returns.loc[~available].notna().any():
-        raise DataValidationError("unavailable mature labels contain future_excess_ret")
-    reason = merged["label_unavailable_reason"].fillna("").astype(str)
-    if reason.loc[~available].eq("").any():
-        raise DataValidationError("unavailable mature labels lack a reason")
-    merged["label_status"] = np.where(available, "available", reason)
-    merged["future_excess_ret"] = returns
-    merged["observation_as_of"] = observation_as_of
-    merged["observation_id"] = merged.apply(
-        lambda row: canonical_payload_hash(
-            {
-                "model_id": str(row["model_id"]),
-                "signal_date": str(row["signal_date"]),
-                "ts_code": str(row["ts_code"]),
-                "horizon": int(row["horizon"]),
-            }
-        ),
-        axis=1,
-    )
-    return merged
-
-
 def _enforce_append_only(current: DataFrame, history: DataFrame) -> DataFrame:
     if history.empty:
         return current
@@ -545,24 +456,6 @@ def _enforce_append_only(current: DataFrame, history: DataFrame) -> DataFrame:
             raise DataValidationError(f"append-only observation content changed for identity={key}")
         keep.append(False)
     return current.loc[keep].copy()
-
-
-def _label_hash(labels: DataFrame) -> str:
-    columns = [
-        "trade_date",
-        "ts_code",
-        "horizon",
-        "entry_date",
-        "exit_date",
-        "future_excess_ret",
-        "is_label_available",
-        "label_unavailable_reason",
-    ]
-    ordered = labels.loc[:, columns].sort_values(
-        ["trade_date", "horizon", "ts_code"], kind="mergesort"
-    )
-    normalized = ordered.astype(object).where(ordered.notna(), None)
-    return canonical_payload_hash(normalized.to_dict("records"))
 
 
 def _validate_date(value: str) -> None:

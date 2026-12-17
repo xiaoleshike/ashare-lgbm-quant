@@ -272,7 +272,9 @@ def test_monitor_cli_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     assert "source hash mismatch" in capsys.readouterr().err
 
 
-def monitoring_fixture(tmp_path: Path) -> tuple[MonitoringService, tuple[Path, ...]]:
+def monitoring_fixture(
+    tmp_path: Path, *, observation_date: str | None = None
+) -> tuple[MonitoringService, tuple[Path, ...]]:
     reports = tmp_path / "reports"
     paper = tmp_path / "paper"
     config_path = tmp_path / "config.yaml"
@@ -377,12 +379,13 @@ def monitoring_fixture(tmp_path: Path) -> tuple[MonitoringService, tuple[Path, .
     )
     artifact_paths.append(report_dir / "production_summary.json")
 
-    observation_dir = reports / "performance_observation" / AS_OF
+    observation_date = observation_date or AS_OF
+    observation_dir = reports / "performance_observation" / observation_date
     observation = pd.DataFrame(
         {
             "observation_id": ["observation-1", "observation-2"],
             "signal_date": ["20231220", "20231220"],
-            "observation_as_of": [AS_OF, AS_OF],
+            "observation_as_of": [observation_date, observation_date],
             "model_id": [MODEL_ID, MODEL_ID],
             "model_role": ["champion", "champion"],
             "horizon": [5, 5],
@@ -405,7 +408,7 @@ def monitoring_fixture(tmp_path: Path) -> tuple[MonitoringService, tuple[Path, .
     observation_manifest = {
         "schema_version": 1,
         "artifact_name": "performance_observation",
-        "observation_as_of": AS_OF,
+        "observation_as_of": observation_date,
         "observation_hash": logical_observation_hash(observation),
         "source_identity_hash": "observation-source",
         "row_count": 2,

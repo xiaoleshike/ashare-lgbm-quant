@@ -8,6 +8,7 @@ from typing import Any, Literal, cast
 import numpy as np
 import pandas as pd
 
+from ashare_quant.models.shadow.storage import canonical_payload_hash
 from ashare_quant.monitoring.performance.decay import safe_decay_ratio
 from ashare_quant.monitoring.performance.schemas import PERFORMANCE_METRIC_COLUMNS
 from ashare_quant.monitoring.performance_observation.storage import (
@@ -167,7 +168,7 @@ def _aggregate_group(
         "model_origin": model_origin,
         "horizon": horizon,
         "feature_hash": str(all_rows["feature_hash"].iloc[0]),
-        "universe_hash": str(all_rows["universe_hash"].iloc[0]),
+        "universe_hash": _universe_identity(all_rows),
         "observation_rows": len(all_rows),
         "available_rows": len(available_rows),
         "sessions": len(daily),
@@ -204,6 +205,13 @@ def _aggregate_group(
         rolling["20"]["top10_average_excess_ret"], historical_top10
     )
     return row, rolling
+
+
+def _universe_identity(rows: DataFrame) -> str:
+    sessions = rows[["signal_date", "universe_hash"]].drop_duplicates().sort_values("signal_date")
+    if sessions.universe_hash.nunique() == 1:
+        return str(sessions.universe_hash.iloc[0])
+    return canonical_payload_hash(sessions.to_dict("records"))
 
 
 def _decile_returns(frame: DataFrame) -> list[dict[str, Any]]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import duckdb
+import numpy as np
 import pandas as pd
 
 from ashare_quant.config.settings import AppSettings
@@ -15,6 +16,39 @@ from ashare_quant.data.security_identity import (
 )
 from ashare_quant.labels.builder import build_label_frame
 from ashare_quant.labels.storage import LABEL_COLUMNS
+from ashare_quant.models.shadow.storage import canonical_payload_hash
+from ashare_quant.monitoring.performance_observation.schemas import OBSERVATION_COLUMNS
+
+type DataFrame = pd.DataFrame
+
+UNIVERSE_EVIDENCE_COLUMNS = ("trade_date", "ts_code", "in_base_universe", "is_suspended")
+
+
+def require_universe_coverage(candidates: DataFrame, universe: DataFrame) -> None:
+    """Check frozen keys before label joins can turn absent flags into False."""
+    missing = sorted(set(UNIVERSE_EVIDENCE_COLUMNS) - set(universe.columns))
+    if missing:
+        raise DataValidationError(f"UNIVERSE_COVERAGE: missing columns {missing}")
+    flags = universe.loc[:, list(UNIVERSE_EVIDENCE_COLUMNS)].set_index(["trade_date", "ts_code"])
+    if flags.index.has_duplicates:
+        raise DataValidationError("UNIVERSE_COVERAGE: duplicate trade_date/ts_code")
+    for role, date in (
+        ("signal", "signal_date"),
+        ("entry", "expected_entry_date"),
+        ("exit", "expected_exit_date"),
+    ):
+        required = pd.MultiIndex.from_frame(
+            candidates[[date, "ts_code"]].drop_duplicates(), names=["trade_date", "ts_code"]
+        )
+        # Absence is not an exclusion. An explicit False remains a usable input.
+        evidence = flags.reindex(required)
+        invalid = ~evidence.isin([True, False]).all(axis=1)
+        if invalid.any():
+            day, code = required[invalid][0]
+            raise DataValidationError(
+                f"UNIVERSE_COVERAGE: {role} missing or invalid evidence "
+                f"trade_date={day} ts_code={code} affected_keys={int(invalid.sum())}"
+            )
 
 
 def build_mature_labels(
@@ -68,6 +102,7 @@ def build_mature_labels(
         source_keys = ["exchange", "cal_date"] if name == "trade_cal" else ["trade_date", "ts_code"]
         if frame.duplicated(source_keys).any():
             raise DataValidationError(f"duplicate observation source keys: {name}")
+    require_universe_coverage(candidates, inputs["universe"])
     labels: list[pd.DataFrame] = []
     for horizon, group in candidates.groupby("horizon", sort=True):
         built = build_label_frame(
@@ -91,3 +126,92 @@ def build_mature_labels(
         labels.append(selected.loc[:, list(LABEL_COLUMNS)])
     result = pd.concat(labels, ignore_index=True)
     return result, {**inputs, "labels": result}
+
+
+def _join_labels(
+    candidates: DataFrame,
+    labels: DataFrame,
+    observation_as_of: str,
+) -> DataFrame:
+    if candidates.empty:
+        return pd.DataFrame(columns=list(OBSERVATION_COLUMNS))
+    selected_labels = labels.loc[
+        :,
+        [
+            "trade_date",
+            "ts_code",
+            "horizon",
+            "entry_date",
+            "exit_date",
+            "future_excess_ret",
+            "is_label_available",
+            "label_unavailable_reason",
+        ],
+    ].copy()
+    selected_labels = selected_labels.rename(columns={"trade_date": "signal_date"})
+    for column in ("signal_date", "ts_code", "entry_date", "exit_date"):
+        selected_labels[column] = selected_labels[column].astype(str)
+    selected_labels["horizon"] = pd.to_numeric(selected_labels["horizon"], errors="raise").astype(
+        int
+    )
+    if selected_labels.duplicated(["signal_date", "ts_code", "horizon"]).any():
+        raise DataValidationError("labels_forward contains duplicate observation keys")
+    merged = candidates.merge(
+        selected_labels,
+        on=["signal_date", "ts_code", "horizon"],
+        how="left",
+        validate="many_to_one",
+        indicator=True,
+    )
+    if merged["_merge"].ne("both").any():
+        missing = int(merged["_merge"].ne("both").sum())
+        raise DataValidationError(f"mature prospective labels are missing; rows={missing}")
+    if (
+        merged["entry_date"].ne(merged["expected_entry_date"])
+        | merged["exit_date"].ne(merged["expected_exit_date"])
+    ).any():
+        raise DataValidationError("label entry/exit dates violate trade_cal maturity contract")
+    available = merged["is_label_available"].fillna(False).astype(bool)
+    returns = pd.to_numeric(merged["future_excess_ret"], errors="coerce")
+    if not np.isfinite(returns.loc[available].to_numpy(dtype=float)).all():
+        raise DataValidationError(
+            "available mature labels contain null or non-finite future_excess_ret"
+        )
+    if returns.loc[~available].notna().any():
+        raise DataValidationError("unavailable mature labels contain future_excess_ret")
+    reason = merged["label_unavailable_reason"].fillna("").astype(str)
+    if reason.loc[~available].eq("").any():
+        raise DataValidationError("unavailable mature labels lack a reason")
+    merged["label_status"] = np.where(available, "available", reason)
+    merged["future_excess_ret"] = returns
+    merged["observation_as_of"] = observation_as_of
+    merged["observation_id"] = merged.apply(
+        lambda row: canonical_payload_hash(
+            {
+                "model_id": str(row["model_id"]),
+                "signal_date": str(row["signal_date"]),
+                "ts_code": str(row["ts_code"]),
+                "horizon": int(row["horizon"]),
+            }
+        ),
+        axis=1,
+    )
+    return merged
+
+
+def _label_hash(labels: DataFrame) -> str:
+    columns = [
+        "trade_date",
+        "ts_code",
+        "horizon",
+        "entry_date",
+        "exit_date",
+        "future_excess_ret",
+        "is_label_available",
+        "label_unavailable_reason",
+    ]
+    ordered = labels.loc[:, columns].sort_values(
+        ["trade_date", "horizon", "ts_code"], kind="mergesort"
+    )
+    normalized = ordered.astype(object).where(ordered.notna(), None)
+    return canonical_payload_hash(normalized.to_dict("records"))

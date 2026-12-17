@@ -8,6 +8,9 @@ import pandas as pd
 
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.shadow.schemas import MODEL_ORIGINS, MODEL_ROLES
+from ashare_quant.monitoring.performance_observation.lineage import (
+    validate_model_lineage as validate_model_lineage,
+)
 from ashare_quant.monitoring.performance_observation.schemas import (
     OBSERVATION_COLUMNS,
     OBSERVATION_KEY,
@@ -78,37 +81,12 @@ def validate_observation_frame(frame: DataFrame, as_of: str) -> None:
             raise DataValidationError(f"retrained observations contain empty {column}")
 
 
-def validate_model_lineage(
-    frame: DataFrame,
-    model_lineage: dict[str, dict[str, Any]],
-) -> None:
-    """Require one stable model role and feature/universe identity per model."""
-
-    for model_id, group in frame.groupby("model_id", sort=True):
-        identity = model_lineage.get(str(model_id))
-        if identity is None:
-            raise DataValidationError(f"observation manifest lacks model lineage: {model_id}")
-        for column in ("model_role", "model_origin", "feature_hash", "universe_hash"):
-            values = set(group[column].astype(str))
-            expected = str(identity.get(column, ""))
-            if len(values) != 1 or values != {expected}:
-                raise DataValidationError(
-                    f"performance observation {column} lineage mismatch: model={model_id}"
-                )
-        role = str(identity["model_role"])
-        if role == "multi_horizon_ensemble":
-            sources = identity.get("source_models")
-            if not isinstance(sources, list) or not sources:
-                raise DataValidationError("ensemble observation lineage lacks source_models")
-            if identity.get("fusion_method") != "percentile_mean":
-                raise DataValidationError("ensemble observation lineage has invalid fusion_method")
-
-
 def validate_source_manifest(manifest: dict[str, Any], directory_name: str) -> None:
     """Validate an observation manifest's prospective-only contract."""
 
     if (
-        manifest.get("schema_version") != 1
+        type(manifest.get("schema_version")) is not int
+        or manifest.get("schema_version") not in {1, 2}
         or manifest.get("artifact_name") != "performance_observation"
     ):
         raise DataValidationError("invalid performance observation artifact identity")

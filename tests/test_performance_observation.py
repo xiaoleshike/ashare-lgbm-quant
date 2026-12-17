@@ -10,6 +10,7 @@ import pytest
 from ashare_quant.cli import main
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.labels.storage import LABEL_COLUMNS
+from ashare_quant.models.shadow.storage import canonical_payload_hash, logical_prediction_hash
 from ashare_quant.monitoring.performance_observation.maturity import (
     maturity_dates,
     open_sessions,
@@ -33,7 +34,9 @@ from ashare_quant.monitoring.performance_observation.validation import (
 
 SIGNAL_DATE = "20240105"
 FEATURE_HASH = "feature-hash"
-UNIVERSE_HASH = "universe-hash"
+UNIVERSE_HASH = canonical_payload_hash(
+    [{"trade_date": SIGNAL_DATE, "ts_code": code} for code in ("000001.SZ", "000002.SZ")]
+)
 PREDICTION_HASH = "prediction-hash"
 PRODUCTION_RUN_ID = "production-run"
 SHADOW_RUN_ID = "shadow-run"
@@ -584,8 +587,30 @@ def test_automatic_observation_catchup_keeps_exact_backlog_denominator(tmp_path,
         "ashare_quant.monitoring.performance_observation.service", fromlist=["load_shadow_sources"]
     ).load_shadow_sources
     _, manifests, hashes = original()
-    second = shadow.copy()
-    second["trade_date"] = sessions[1]
+    day = sessions[1]
+    pool = canonical_payload_hash(
+        [{"trade_date": day, "ts_code": code} for code in ("000001.SZ", "000002.SZ")]
+    )
+    second = shadow.assign(
+        native_horizon=shadow.native_horizon.astype("Int64"),
+        trade_date=day,
+        universe_hash=pool,
+        shadow_run_id="second",
+        production_run_id="production-2",
+    )
+    digest = logical_prediction_hash(second)
+    second["prediction_hash"] = digest
+    manifests.append(
+        {
+            **manifests[0],
+            "source_signal_date": day,
+            "universe_hash": pool,
+            "shadow_run_id": "second",
+            "production_run_id": "production-2",
+            "prediction_hash": digest,
+        }
+    )
+    hashes[day] = "second-shadow-file-hash"
     both = pd.concat([shadow, second], ignore_index=True)
     monkeypatch.setattr(module, lambda **kwargs: (both.copy(), manifests, hashes))
     service.batch_signal_dates = 1

@@ -743,11 +743,17 @@ def test_mature_observation_runs_before_monitoring_under_outer_lock(tmp_path, fa
 
     pipeline.performance_observation = Observe()
     pipeline.monitoring = Monitor(tmp_path / "reports")
+    pipeline.retraining = FakeRetrainingService(fail=False)
     result = pipeline.run("20240105")
     stages = load_json(result.run.manifest_path)["stages"]
     names = [stage["name"] for stage in stages]
     assert names.index("performance_observation") < names.index("monitoring")
     assert order == (["observe"] if fail else ["observe", "monitor"])
+    closed = load_json(tmp_path / "reports/20240105/closed_loop_manifest.json")
+    retraining = next(s for s in closed["stages"] if s["name"] == "retraining_evaluation")
+    assert retraining["metrics"]["component_status"] == "failed"
+    assert ("monitoring unavailable" if fail else "backlog remains") in retraining["metrics"][
+        "error"
+    ]
     if fail:
-        closed = load_json(tmp_path / "reports/20240105/closed_loop_manifest.json")
         assert next(s for s in closed["stages"] if s["name"] == "monitoring")["status"] == "warning"

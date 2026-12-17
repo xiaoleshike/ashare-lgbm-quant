@@ -11,6 +11,7 @@ import pytest
 from tests.test_performance_observation import (
     PRODUCTION_RUN_ID,
     SIGNAL_DATE,
+    UNIVERSE_HASH,
     _shadow_predictions,
     observation_fixture,
 )
@@ -65,10 +66,22 @@ def _fixture(tmp_path, *, rerun=True):
             "as_of": SIGNAL_DATE,
             "prediction_hash": digest,
             "feature_hash": "feature-hash",
-            "universe_hash": "universe-hash",
+            "universe_hash": UNIVERSE_HASH,
             "prediction_rows": len(rows),
             "models": [
-                {"model_id": model, "model_role": role, "access_policy": "prospective_production"}
+                {
+                    "model_id": model,
+                    "model_role": role,
+                    "access_policy": "prospective_production",
+                    **(
+                        {
+                            "source_models": [f"challenger-h{h}" for h in (5, 10, 20, 60)],
+                            "fusion_method": "percentile_mean",
+                        }
+                        if role == "multi_horizon_ensemble"
+                        else {}
+                    ),
+                }
                 for model, role in rows[["model_id", "model_role"]]
                 .drop_duplicates()
                 .itertuples(index=False, name=None)
@@ -429,7 +442,7 @@ def _sidecar(reports, directory, *, qualification=False):
         "prediction_rows": len(rows),
         "prediction_hash": digest,
         "feature_hash": "feature-hash",
-        "universe_hash": "universe-hash",
+        "universe_hash": UNIVERSE_HASH,
         "validation_manifest_hash": file_sha256(validation_root / "manifest.json"),
         "models": [
             {
@@ -442,6 +455,30 @@ def _sidecar(reports, directory, *, qualification=False):
     }
     publish_shadow_bundle(output_dir=output, predictions=rows, manifest_without_file_hash=manifest)
     return output
+
+
+@pytest.mark.parametrize("qualification", [False, True])
+def test_pinned_sidecar_retains_qualification_scope_through_monitor(
+    tmp_path, monkeypatch, qualification
+):
+    from ashare_quant.monitoring.performance.loader import load_observation_sources
+
+    service, sessions, _ = observation_fixture(tmp_path, monkeypatch)
+    reports, _, directory, original, _ = _fixture(tmp_path)
+    sidecar = _sidecar(reports, directory, qualification=qualification)
+    _pin(original, sidecar)
+    monkeypatch.setattr(
+        "ashare_quant.monitoring.performance_observation.service.load_shadow_sources",
+        load_shadow_sources,
+    )
+    service.run(sessions[6])
+    loaded = load_observation_sources(reports, sessions[6])
+    model = loaded.model_lineage["retrained-model"]
+    assert model["qualification_only"] is qualification
+    assert model["qualification_run_id"] == ("qualification-1" if qualification else "")
+    assert model["signals"][SIGNAL_DATE]["source_sha256"] == file_sha256(
+        sidecar / "predictions.parquet"
+    )
 
 
 @pytest.mark.parametrize("qualification", [False, True])

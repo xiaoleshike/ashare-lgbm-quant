@@ -16,6 +16,18 @@ from ashare_quant.models.shadow.storage import (
     canonical_payload_hash,
     file_sha256,
 )
+from ashare_quant.monitoring.performance_observation.label_inputs import (
+    UNIVERSE_EVIDENCE_COLUMNS,
+    _join_labels,
+    _label_hash,
+    require_universe_coverage,
+)
+from ashare_quant.monitoring.performance_observation.lineage import (
+    LINEAGE_CONTRACT,
+    Lineage,
+    merge_model_lineage,
+)
+from ashare_quant.monitoring.performance_observation.maturity import maturity_dates, open_sessions
 from ashare_quant.monitoring.performance_observation.schemas import (
     OBSERVATION_COLUMNS,
     OBSERVATION_KEY,
@@ -23,6 +35,97 @@ from ashare_quant.monitoring.performance_observation.schemas import (
 from ashare_quant.utils.manifest import atomic_write_json
 
 type DataFrame = pd.DataFrame
+
+
+def observation_source_identity(manifest: dict[str, Any]) -> str:
+    """Keep historical v1/v2 inputs reproducible; bind new per-signal records explicitly."""
+    base = canonical_payload_hash(
+        {
+            key: manifest.get(key)
+            for key in (
+                "observation_as_of",
+                "shadow_prediction_hashes",
+                "history_observation_hashes",
+                "calendar_hash",
+                "label_hash",
+                "label_manifest_identity",
+                "config_hash",
+            )
+        }
+    )
+    if manifest["schema_version"] == 2:
+        base = canonical_payload_hash([base, manifest["label_generation"], manifest["coverage"]])
+    if "lineage_contract" not in manifest:
+        return base
+    return canonical_payload_hash(
+        [
+            base,
+            manifest["lineage_contract"],
+            manifest["model_lineage"],
+            manifest["observation_hash"],
+        ]
+    )
+
+
+def _verify_frozen_batch(
+    frame: DataFrame, manifest: dict[str, Any], inputs: dict[str, DataFrame]
+) -> None:
+    labels = inputs["labels"]
+    coverage = manifest.get("coverage")
+    available = int(frame.label_status.eq("available").sum())
+    counts = (
+        "total_mature_rows",
+        "previously_observed_rows",
+        "new_mature_rows",
+        "backlog_rows",
+        "available_rows",
+    )
+    if (
+        not isinstance(coverage, dict)
+        or any(type(coverage.get(k)) is not int or coverage[k] < 0 for k in counts)
+        or manifest.get("row_count") != len(frame)
+        or manifest.get("available_rows") != available
+        or coverage["new_mature_rows"] != len(frame)
+        or coverage["available_rows"] != available
+        or coverage.get("reason_counts") != frame.label_status.value_counts().to_dict()
+        or coverage["total_mature_rows"]
+        != (coverage["previously_observed_rows"] + len(frame) + coverage["backlog_rows"])
+    ):
+        raise DataValidationError("observation coverage reconciliation failed")
+    cutoff = manifest["observation_as_of"]
+    if manifest.get("maturity_through") != cutoff or not frame.observation_as_of.eq(cutoff).all():
+        raise DataValidationError("observation maturity cutoff mismatch")
+    if _label_hash(labels) != manifest.get("label_hash"):
+        raise DataValidationError("frozen observation label hash mismatch")
+    if set(labels[["trade_date", "ts_code", "horizon"]].itertuples(index=False, name=None)) != set(
+        frame[["signal_date", "ts_code", "horizon"]].itertuples(index=False, name=None)
+    ):
+        raise DataValidationError("frozen observation label population mismatch")
+    if frame.empty:
+        return
+    sessions = open_sessions(inputs["trade_cal"])
+    if sessions[-1] > cutoff:
+        raise DataValidationError("frozen calendar exceeds observation cutoff")
+    # Verify the original join against only this sealed batch, never live labels or prices.
+    candidates = frame.drop(
+        columns=[
+            "observation_id",
+            "observation_as_of",
+            "entry_date",
+            "exit_date",
+            "future_excess_ret",
+            "label_status",
+        ]
+    ).copy()
+    for (day, horizon), rows in frame.groupby(["signal_date", "horizon"]):
+        entry, exit_date = maturity_dates(sessions, str(day), int(str(horizon)))
+        candidates.loc[rows.index, "expected_entry_date"] = entry
+        candidates.loc[rows.index, "expected_exit_date"] = exit_date
+    require_universe_coverage(candidates, inputs["universe"])
+    rebuilt = _join_labels(candidates, labels, cutoff)
+    if logical_observation_hash(rebuilt) != manifest["observation_hash"]:
+        raise DataValidationError("observation differs from frozen labels or maturity")
+
 
 LINEAGE_COLUMNS: tuple[str, ...] = (
     "model_origin",
@@ -79,7 +182,12 @@ def observation_content_hash(row: pd.Series) -> str:
     return canonical_payload_hash(payload)
 
 
-def read_observation_artifact(output_dir: Path) -> tuple[DataFrame, dict[str, Any]] | None:
+def read_observation_artifact(
+    output_dir: Path,
+    *,
+    lineage: Lineage | None = None,
+    history_hashes: dict[str, str] | None = None,
+) -> tuple[DataFrame, dict[str, Any]] | None:
     """Read and verify one complete observation artifact."""
 
     parquet_path = output_dir / "observation.parquet"
@@ -94,17 +202,31 @@ def read_observation_artifact(output_dir: Path) -> tuple[DataFrame, dict[str, An
     if not isinstance(manifest, dict):
         raise DataValidationError("performance observation manifest must be an object")
     if (
-        manifest.get("schema_version") not in {1, 2}
+        type(manifest.get("schema_version")) is not int
+        or manifest.get("schema_version") not in {1, 2}
         or manifest.get("artifact_name") != "performance_observation"
     ):
         raise DataValidationError("invalid performance observation artifact identity")
+    if manifest["schema_version"] == 1 and any(
+        key in manifest for key in ("label_generation", "coverage", "source_file_hashes")
+    ):
+        raise DataValidationError("invalid observation manifest: downgraded frozen sources")
     if file_sha256(parquet_path) != manifest.get("parquet_file_sha256"):
         raise DataValidationError("performance observation Parquet hash mismatch")
+    inputs: dict[str, DataFrame] = {}
     if manifest.get("schema_version") == 2:
         frozen = manifest.get("source_file_hashes")
         if not isinstance(frozen, dict) or "labels" not in frozen:
             raise DataValidationError("observation frozen sources missing")
         generation = manifest.get("label_generation", {})
+        if (
+            not isinstance(generation, dict)
+            or generation.get("contract") != "frozen_keys_cutoff_inputs_v1"
+            or not isinstance(generation.get("settings"), dict)
+            or generation["settings"].get("delay_unsellable_exit") is not False
+            or not isinstance(generation.get("input_hashes"), dict)
+        ):
+            raise DataValidationError("invalid observation frozen generation contract")
         input_hashes = generation.get("input_hashes", {})
         expected = (
             {"labels"}
@@ -119,23 +241,25 @@ def read_observation_artifact(output_dir: Path) -> tuple[DataFrame, dict[str, An
                 "universe",
             }
         )
-        if set(frozen) != expected or set(input_hashes) != expected:
+        sources = output_dir / "sources"
+        if (
+            set(frozen) != expected
+            or set(input_hashes) != expected
+            or not sources.is_dir()
+            or sources.is_symlink()
+            or {p.name for p in sources.iterdir()} != {f"{k}.parquet" for k in expected}
+        ):
             raise DataValidationError("observation frozen source inventory mismatch")
         for name, digest in frozen.items():
-            if name not in {
-                "trade_cal",
-                "daily",
-                "adj_factor",
-                "stk_limit",
-                "index_daily",
-                "universe",
-                "labels",
-            }:
-                raise DataValidationError("invalid frozen source name")
-            source = output_dir / "sources" / f"{name}.parquet"
-            if not source.is_file() or file_sha256(source) != digest:
+            source = sources / f"{name}.parquet"
+            if source.is_symlink() or not source.is_file() or file_sha256(source) != digest:
                 raise DataValidationError("observation frozen source hash mismatch")
-            logical = source_content_hash(pd.read_parquet(source))
+            data = pd.read_parquet(source)
+            if name in {"trade_cal", "labels"}:
+                inputs[name] = data
+            elif name == "universe":
+                inputs[name] = data.filter(items=list(UNIVERSE_EVIDENCE_COLUMNS))
+            logical = source_content_hash(data)
             if logical != input_hashes[name]:
                 raise DataValidationError("observation frozen source logical hash mismatch")
         if file_sha256(metrics_path) != manifest.get("metrics_file_sha256"):
@@ -159,41 +283,17 @@ def read_observation_artifact(output_dir: Path) -> tuple[DataFrame, dict[str, An
         raise DataValidationError("performance observation logical hash mismatch")
     frame = normalize_observation_lineage(raw)
     _validate_frame(frame)
-    if manifest.get("schema_version") == 2:
-        coverage = manifest.get("coverage", {})
-        if (
-            manifest.get("row_count") != len(frame)
-            or coverage.get("new_mature_rows") != len(frame)
-            or coverage.get("available_rows") != int(frame.label_status.eq("available").sum())
-            or coverage.get("total_mature_rows")
-            != (
-                coverage.get("previously_observed_rows", -1)
-                + len(frame)
-                + coverage.get("backlog_rows", -1)
-            )
-        ):
-            raise DataValidationError("observation coverage reconciliation failed")
-        base_identity = {
-            key: manifest.get(key)
-            for key in (
-                "observation_as_of",
-                "shadow_prediction_hashes",
-                "history_observation_hashes",
-                "calendar_hash",
-                "label_hash",
-                "label_manifest_identity",
-                "config_hash",
-            )
-        }
-        expected_identity = canonical_payload_hash(
-            [
-                canonical_payload_hash(base_identity),
-                manifest["label_generation"],
-                coverage,
-            ]
-        )
-        if manifest.get("source_identity_hash") != expected_identity:
+    if manifest["schema_version"] == 2:
+        _verify_frozen_batch(frame, manifest, inputs)
+    if "lineage_contract" in manifest and manifest["lineage_contract"] != LINEAGE_CONTRACT:
+        raise DataValidationError("unsupported observation lineage contract")
+    if manifest["schema_version"] == 2 or "lineage_contract" in manifest:
+        if manifest.get("source_identity_hash") != observation_source_identity(manifest):
             raise DataValidationError("observation source identity mismatch")
+        if history_hashes is not None and manifest["history_observation_hashes"] != history_hashes:
+            raise DataValidationError("observation history hash bindings differ")
+    if lineage is not None or "lineage_contract" in manifest:
+        merge_model_lineage(lineage if lineage is not None else {}, manifest, frame)
     return frame, manifest
 
 
@@ -202,6 +302,7 @@ def load_observation_history(
     *,
     before_or_on: str,
     exclude_date: str | None = None,
+    lineage: Lineage | None = None,
 ) -> tuple[DataFrame, dict[str, str]]:
     """Load prior immutable batches and reject duplicate append-only identities."""
 
@@ -212,10 +313,12 @@ def load_observation_history(
     for directory in sorted(path for path in root.iterdir() if path.is_dir()):
         if directory.name > before_or_on or directory.name == exclude_date:
             continue
-        artifact = read_observation_artifact(directory)
+        artifact = read_observation_artifact(directory, lineage=lineage, history_hashes=hashes)
         if artifact is None:
             raise DataValidationError(f"incomplete performance observation artifact: {directory}")
         frame, manifest = artifact
+        if manifest.get("observation_as_of") != directory.name:
+            raise DataValidationError("observation history cutoff mismatch")
         frames.append(frame)
         hashes[directory.name] = str(manifest["observation_hash"])
     if not frames:

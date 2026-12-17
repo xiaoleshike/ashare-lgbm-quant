@@ -13,6 +13,7 @@ from tests.test_screening_evidence import fixture_settings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.shadow.scoring import add_score_percentile
 from ashare_quant.models.shadow.storage import (
+    canonical_payload_hash,
     file_sha256,
     logical_prediction_hash,
     publish_shadow_bundle,
@@ -41,6 +42,9 @@ def outcome_fixture(tmp_path):
     run_id = "fixture_run"
     shadow_dir = paths.reports / "shadow_predictions" / day
     reference = pd.read_parquet(paths.reports / day / "predictions.parquet")
+    universe_hash = canonical_payload_hash(
+        reference[["trade_date", "ts_code"]].astype(str).sort_values("ts_code").to_dict("records")
+    )
     frame = add_score_percentile(reference).assign(
         model_role="champion",
         model_origin="champion",
@@ -49,7 +53,7 @@ def outcome_fixture(tmp_path):
         production_run_id=run_id,
         shadow_run_id="shadow_fixture",
         feature_hash="b" * 64,
-        universe_hash="c" * 64,
+        universe_hash=universe_hash,
         access_policy="prospective_production",
     )
     frame["prediction_hash"] = logical_prediction_hash(frame)
@@ -60,7 +64,7 @@ def outcome_fixture(tmp_path):
         shadow_run_id="shadow_fixture",
         prediction_hash=logical_prediction_hash(frame),
         feature_hash="b" * 64,
-        universe_hash="c" * 64,
+        universe_hash=universe_hash,
         prediction_rows=len(frame),
         config_hash="a" * 64,
         models=[

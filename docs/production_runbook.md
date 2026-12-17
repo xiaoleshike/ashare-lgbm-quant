@@ -161,6 +161,48 @@ validated on read. Pending mature prediction keys are independent of outcomes;
 missing returns retain their unavailable reasons. Missing source datasets or
 missing signal-Universe rows block publication rather than drop prediction keys.
 
+Before automatic label generation, each selected security must have an unambiguous
+Universe row on its signal, entry and ordinary exit sessions. These dates come
+from the governed calendar for that horizon, not the first and last dates in
+the partition. Both `in_base_universe` and `is_suspended` must be known flags.
+An explicit exclusion is valid evidence; an absent row is not. This check does
+not require a quote on every session, fill missing returns, or change label
+tradability rules. An unused intermediate date does not block this batch.
+
+On `UNIVERSE_COVERAGE`, inspect the reported role, date, sample security and
+affected key count. Check the actual partition rows against the frozen prediction
+keys, including other horizons using the date. Do not skip keys or rerun a full
+historical production day to repair a partition. Obtain separate authorization
+for any input repair. A failed batch publishes nothing; a retry must recheck all
+required keys. The v2 reader repeats the check against its own frozen Universe
+using calendar-derived dates, so changes to live inputs cannot repair a sealed
+batch. Investigate any incompatible historical batch without rewriting it.
+
+Universe coverage does not establish when a prediction was available. Compare
+the original Shadow publication time to the intended entry session independently.
+Do not count a retrospective prediction as prospective evidence merely because
+a production invocation succeeded or its signal date precedes entry.
+
+Formal performance monitoring accepts v1 and v2 together, ordered by observation
+date through the requested cutoff. For v2 it verifies the sealed source inventory,
+reconciles coverage and label keys, and repeats the maturity and label join using
+the batch's frozen calendar and labels, not current market data or live labels.
+A zero-row v2 batch seals only empty labels. It contributes a source identity,
+not a return. Unknown schemas or lineage contracts block consumption.
+
+New batches of either version declare `lineage_contract=model_signal_lineage_v1`.
+Role, origin, features, component models, fusion and retraining/qualification
+identities must agree for a model. Its `signals` map binds each signal date to the
+production and Shadow runs, source key/file hash, prediction and Universe hashes,
+native horizon and full prediction projection. Different dates can have different
+eligible securities. The producer verifies the entire daily prediction key set
+before selecting mature horizons; later horizons must match that same population.
+Older flat records retain their per-batch Universe check and shared signal IDs are
+cross-checked on overlap. They are not rewritten or credited with new evidence.
+In performance metrics, `universe_hash` retains a single shared hash or, for
+multiple pools, hashes the distinct `(signal_date, universe_hash)` records sorted
+by date, including observations with unavailable labels.
+
 At most eight pending signal dates are processed per invocation in chronological
 order. The coverage record reconciles total mature keys, previously observed keys,
 new rows and remaining backlog. A failed observation stage blocks that invocation's
@@ -169,6 +211,14 @@ retraining evaluation until catch-up completes. Empty performance tables explici
 report `INSUFFICIENT_OBSERVATIONS`; they are not evidence of model health.
 The standalone legacy `monitor observe` command continues to consume existing
 labels; automatic label generation is wired through the locked production path.
+
+For incident triage inspect each of `performance_observation`, `monitoring` and
+`retraining_evaluation` in the exact production run manifest. Check
+`result.status`, `result.metrics.component_status`, the recorded reason and
+observation coverage. An outer successful Champion run can contain degraded
+components. A blocked evaluation is not a decision against retraining. Verify
+the failed dates and pending keys read-only before requesting a separate
+authorization for any production catch-up.
 
 Current production drift freezes a model/feature-specific deployment reference in
 `reports/current_drift/references/` and immutable daily measurement samples in
