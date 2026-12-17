@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from tests.publication_fixture import legacy_receipt
 
 from ashare_quant.cli import main
 from ashare_quant.config.settings import (
@@ -280,7 +281,7 @@ def monitoring_fixture(
     config_path = tmp_path / "config.yaml"
     config_path.write_text("project_name: fixture\n", encoding="utf-8")
     settings = AppSettings(
-        paths=PathSettings(reports=reports, paper_trading=paper),
+        paths=PathSettings(reports=reports, paper_trading=paper, runs=tmp_path / "runs"),
         paper_trading=PaperTradingSettings(
             portfolios=(
                 PaperPortfolioSettings(
@@ -366,7 +367,7 @@ def monitoring_fixture(
     production_summary = {
         "schema_version": 1,
         "artifact_name": "production_daily_summary",
-        "run_id": "production-run",
+        "run_id": "monitor-input-run",
         "as_of": AS_OF,
         "model_id": MODEL_ID,
         "candidate_count": 2,
@@ -378,6 +379,7 @@ def monitoring_fixture(
         encoding="utf-8",
     )
     artifact_paths.append(report_dir / "production_summary.json")
+    legacy_receipt(tmp_path, AS_OF)
 
     observation_date = observation_date or AS_OF
     observation_dir = reports / "performance_observation" / observation_date

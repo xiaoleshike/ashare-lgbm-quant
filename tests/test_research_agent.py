@@ -6,6 +6,7 @@ from typing import Any
 
 import pandas as pd
 import pytest
+from tests.publication_fixture import legacy_receipt
 
 from ashare_quant.cli import main
 from ashare_quant.config.settings import ResearchAgentSettings
@@ -467,6 +468,7 @@ def research_agent_fixture(
         },
     )
     (paper / "report.md").write_text(injection, encoding="utf-8")
+    legacy_receipt(tmp_path, AS_OF)
     return reports, config
 
 

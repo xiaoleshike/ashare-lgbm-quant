@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -48,7 +49,11 @@ from ashare_quant.orchestration.lock import (
     DEFAULT_PRODUCTION_LOCK_PATH,
     production_lock,
 )
-from ashare_quant.orchestration.publication import validate_production_publication
+from ashare_quant.orchestration.publication import (
+    guard_publication,
+    validate_production_publication,
+)
+from ashare_quant.orchestration.publication_access import report_owner
 from ashare_quant.orchestration.run_manifest import (
     DEFAULT_RUNS_ROOT,
     ProductionRun,
@@ -434,7 +439,7 @@ class ProductionPipeline:
         command = f"ashare-quant pipeline production --as-of {as_of}"
         if dry_run:
             command += " --dry-run"
-        with production_lock(self.lock_path, command=command):
+        with production_lock(self.lock_path, command=command) as lock, ExitStack() as scope:
             production_stages = (
                 (
                     *PRODUCTION_STAGE_NAMES[:-1],
@@ -480,6 +485,14 @@ class ProductionPipeline:
             )
             try:
                 resolved_as_of = self.as_of_resolver(as_of)
+                if not dry_run:
+                    # Recheck under the actual production lock, even on direct calls and retries.
+                    guard_publication(self.reports_root, self.runs_root, resolved_as_of)
+                    scope.enter_context(
+                        report_owner(
+                            lock, self.reports_root, resolved_as_of, self.runs_root, run.run_id
+                        )
+                    )
             except Exception as error:  # noqa: BLE001 - persist invalid-session failure.
                 record_failure(run, error)
                 return ProductionPipelineResult(
@@ -775,13 +788,19 @@ class ProductionPipeline:
         result: CandidateSelectionResult = self.candidates.select(as_of)
         state["candidate_result"] = result
         report_dir = result.output_path.parent
-        paths = (str(result.output_path), str(report_dir / "candidates_manifest.json"))
+        paths = (
+            str(result.output_path),
+            str(report_dir / "candidates_manifest.json"),
+            str(report_dir / "candidate.csv"),
+            str(report_dir / "candidates_summary.json"),
+        )
         return StageResult(
             "success",
             paths,
             {
                 "candidate_count": result.candidate_count,
                 "filtered_counts": result.filtered_counts,
+                "candidate_files_version": 2,
                 "model_id": result.model_id,
             },
         )

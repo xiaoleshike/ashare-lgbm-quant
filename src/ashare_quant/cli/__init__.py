@@ -137,6 +137,7 @@ from ashare_quant.orchestration.production import (
     ProductionDailyStageExecutor,
     ProductionPipeline,
 )
+from ashare_quant.orchestration.publication_access import report_settings
 from ashare_quant.orchestration.scheduler import (
     FullDataUpdateScheduler,
     ProductionScheduler,
@@ -1031,8 +1032,26 @@ def add_backtest_parser(subparsers: argparse._SubParsersAction[argparse.Argument
 def add_pipeline_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Add locked production orchestration commands."""
 
+    from ashare_quant.cli.shadow_qualification import add_parsers
+
     parser = subparsers.add_parser("pipeline", help="Run locked production workflows.")
     commands = parser.add_subparsers(dest="pipeline_command", required=True)
+    add_parsers(commands)
+    audit = commands.add_parser(
+        "audit-schedule", help="Reconcile scheduled triggers and production reports read-only."
+    )
+    audit.add_argument("--start-date", required=True, help="First local day (YYYYMMDD).")
+    audit.add_argument("--end-date", required=True, help="Last local day (YYYYMMDD).")
+    incident = commands.add_parser(
+        "publication-incident", help="Record a pinned report conflict without repairing it."
+    )
+    incident.add_argument("--as-of", required=True)
+    incident.add_argument("--run-id", required=True)
+    incident.add_argument("--receipt-sha256", required=True)
+    verify = commands.add_parser(
+        "publication-incident-validate", help="Recheck a report conflict against current files."
+    )
+    verify.add_argument("--artifact", type=Path, required=True)
     daily = commands.add_parser("daily", help="Update and validate daily production artifacts.")
     daily.add_argument(
         "--as-of",
@@ -2571,7 +2590,8 @@ def run_models_command(args: argparse.Namespace) -> int:
     if args.models_command == "observation-log":
         recorder = ProductionObservationRecorder(reports_root)
         try:
-            observation = recorder.record(args.as_of)
+            with report_settings(settings):
+                observation = recorder.record(args.as_of)
         except (DataValidationError, OSError, ValueError) as error:
             print(f"production observation failed: {error}", file=sys.stderr)
             return 2
@@ -2860,7 +2880,8 @@ def run_models_command(args: argparse.Namespace) -> int:
             freshness=freshness,
         )
         try:
-            inference_result = inference_engine.predict(args.as_of)
+            with report_settings(settings):
+                inference_result = inference_engine.predict(args.as_of)
         except (DataValidationError, OSError, ValueError) as error:
             print(f"production prediction failed: {error}", file=sys.stderr)
             return 2
@@ -2987,7 +3008,8 @@ def run_strategy_command(args: argparse.Namespace) -> int:
         ),
     )
     try:
-        result = selector.select(args.as_of)
+        with report_settings(settings):
+            result = selector.select(args.as_of)
     except (DataValidationError, OSError, ValueError) as error:
         print(f"strategy candidate selection failed: {error}", file=sys.stderr)
         return 2
@@ -3018,7 +3040,8 @@ def run_research_command(args: argparse.Namespace) -> int:
             settings=settings.research.decision_support,
         )
         try:
-            decision_result = support.generate(args.as_of)
+            with report_settings(settings):
+                decision_result = support.generate(args.as_of)
         except (DataValidationError, OSError, ValueError) as error:
             print(f"investment decision support failed: {error}", file=sys.stderr)
             return 2
@@ -3037,7 +3060,8 @@ def run_research_command(args: argparse.Namespace) -> int:
             settings=settings.research.explainability,
         )
         try:
-            explanation_result = engine.explain(args.as_of)
+            with report_settings(settings):
+                explanation_result = engine.explain(args.as_of)
         except (DataValidationError, OSError, ValueError) as error:
             print(f"research explanation failed: {error}", file=sys.stderr)
             return 2
@@ -3057,7 +3081,8 @@ def run_research_command(args: argparse.Namespace) -> int:
         settings=settings.research.daily_report,
     )
     try:
-        report_result = generator.generate(args.as_of)
+        with report_settings(settings):
+            report_result = generator.generate(args.as_of)
     except (DataValidationError, OSError, ValueError) as error:
         print(f"daily research report failed: {error}", file=sys.stderr)
         return 2
@@ -3086,18 +3111,20 @@ def run_research_agent_command(args: argparse.Namespace) -> int:
     )
     try:
         if args.research_agent_command == "generate":
-            result = service.generate(args.as_of)
+            with report_settings(settings):
+                result = service.generate(args.as_of)
             print(
                 f"research_agent: as_of={result.as_of} mode={result.generation_mode} "
                 f"run_id={result.run_id} idempotent={result.idempotent} "
                 f"output={result.output_dir}"
             )
             return 0
-        validation = (
-            service.validate(args.as_of)
-            if args.research_agent_command == "validate"
-            else service.status(args.as_of)
-        )
+        with report_settings(settings):
+            validation = (
+                service.validate(args.as_of)
+                if args.research_agent_command == "validate"
+                else service.status(args.as_of)
+            )
     except (DataValidationError, OSError, ValueError) as error:
         print(f"research agent failed: {error}", file=sys.stderr)
         return 2
@@ -3287,6 +3314,55 @@ def run_pipeline_command(args: argparse.Namespace) -> int:
 
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
+    if args.pipeline_command.startswith("shadow-qualification-"):
+        from ashare_quant.cli.shadow_qualification import run as qualify_shadow
+
+        return qualify_shadow(settings, args)
+    if args.pipeline_command in {"publication-incident", "publication-incident-validate"}:
+        from ashare_quant.orchestration.publication_incidents import (
+            register_incident,
+            validate_incident,
+        )
+
+        try:
+            if args.pipeline_command == "publication-incident":
+                path = register_incident(
+                    settings,
+                    as_of=args.as_of,
+                    run_id=args.run_id,
+                    receipt_sha256=args.receipt_sha256,
+                )
+                print(json.dumps({"artifact": str(path.absolute())}))
+            else:
+                incident = validate_incident(settings, args.artifact)
+                print(
+                    json.dumps({"validation": "PASS", "incident_hash": incident["incident_hash"]})
+                )
+        except (
+            DataValidationError,
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ) as error:
+            print(f"publication incident invalid: {error}", file=sys.stderr)
+            return 2
+        return 0
+    if args.pipeline_command == "audit-schedule":
+        from ashare_quant.orchestration.schedule_audit import audit_schedule
+
+        try:
+            audit = audit_schedule(settings, start_date=args.start_date, end_date=args.end_date)
+        except ProductionLockError as error:
+            print(f"schedule audit unavailable: {error}", file=sys.stderr)
+            return 3
+        except (DataValidationError, OSError, ValueError) as error:
+            print(f"schedule audit invalid: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(audit, sort_keys=True, ensure_ascii=False))
+        return 1 if audit["issue_days"] or audit["invalid_invocations"] else 0
+
     config_path = Path(effective_config_path(args.config))
     runs_root = production_runs_root(settings.paths.paper_trading)
     lock_path = configured_production_lock_path(settings.paths.runs)
@@ -3589,6 +3665,9 @@ def run_paper_trading_command(args: argparse.Namespace) -> int:
             print(f"paper trading failed: {error}", file=sys.stderr)
             return 2
 
+    if args.paper_trading_command != "init":
+        # Dated service operations own the configured lock, also for direct callers.
+        return operation()
     return run_production_cli_command(
         operation,
         lock_path=configured_production_lock_path(settings.paths.runs),
@@ -3597,7 +3676,7 @@ def run_paper_trading_command(args: argparse.Namespace) -> int:
 
 
 def run_monitor_command(args: argparse.Namespace) -> int:
-    """Run read-only monitoring without acquiring or modifying trading state."""
+    """Run monitoring without modifying trading state; dated report writes use the lock."""
 
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
@@ -4308,6 +4387,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point."""
 
     args = build_parser().parse_args(argv)
+    try:
+        return _dispatch(args)
+    except ProductionLockError as error:
+        print(f"production run blocked: {error}", file=sys.stderr)
+        return 3
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "doctor":
         return run_doctor(args.config)
     if args.command == "config-check":

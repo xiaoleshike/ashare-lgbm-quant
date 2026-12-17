@@ -32,6 +32,7 @@ from ashare_quant.monitoring.reporting import build_monitor_summary, render_moni
 from ashare_quant.monitoring.schemas import MonitoringResult
 from ashare_quant.monitoring.validation import validate_monitoring_sources
 from ashare_quant.orchestration.lock import production_runs_root
+from ashare_quant.orchestration.publication_access import dated_operation
 from ashare_quant.utils.manifest import atomic_write_json, config_hash, current_git_info
 
 
@@ -65,6 +66,7 @@ class MonitoringService:
             reports_root=self.reports_root,
         )
 
+    @dated_operation("monitor")
     def run(self, as_of: str) -> MonitoringResult:
         """Validate, calculate, and atomically publish one monitoring snapshot."""
 

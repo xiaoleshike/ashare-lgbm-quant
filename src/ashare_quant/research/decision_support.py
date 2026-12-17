@@ -18,6 +18,7 @@ import pandas as pd
 
 from ashare_quant.config.settings import DecisionSupportSettings
 from ashare_quant.data.exceptions import DataValidationError
+from ashare_quant.orchestration.publication_access import dated_operation
 from ashare_quant.utils.manifest import atomic_write_json
 
 type DataFrame = pd.DataFrame
@@ -56,6 +57,7 @@ class InvestmentDecisionSupport:
         self.freeze_screening = freeze_screening
         self.local_cards = local_cards
 
+    @dated_operation("decision")
     def generate(self, as_of: str) -> DecisionSupportResult:
         """Generate deterministic JSON and Markdown from existing research artifacts."""
 

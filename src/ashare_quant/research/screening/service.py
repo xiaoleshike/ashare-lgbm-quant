@@ -69,7 +69,7 @@ def failure_code(exc: Exception) -> str:
     if isinstance(exc, DataValidationError):
         if str(exc).startswith("RESEARCH_LOCKBOX_VIOLATION"):
             return "RESEARCH_LOCKBOX_VIOLATION"
-        if "SSE trade_cal" in str(exc):
+        if "SSE trade_cal" in str(exc) or str(exc).startswith("CALENDAR_UNVERIFIED:"):
             return "CALENDAR_INCOMPLETE"
         if "screening source" in str(exc):
             return "SOURCE_INVALID"

@@ -17,6 +17,7 @@ import pandas as pd
 from ashare_quant.config.settings import AppSettings, PaperPortfolioSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.registry import ModelRegistry
+from ashare_quant.orchestration.publication_access import dated_operation, require_paper_source
 from ashare_quant.paper_trading.sessions import session_hashes, validate_account_history
 from ashare_quant.paper_trading.signals import PaperSignalProvider
 from ashare_quant.paper_trading.storage import append_ledger, payload_sha256, read_ledger
@@ -252,6 +253,7 @@ class PaperTradingService:
             atomic_write_json(manifest_path, manifest)
         return PaperTradingInitResult(len(accounts), created, self.paper_root)
 
+    @dated_operation("rebalance")
     def rebalance(
         self,
         as_of: str,
@@ -260,6 +262,8 @@ class PaperTradingService:
     ) -> PaperTradingRebalanceResult:
         """Create T+1 target-weight orders from immutable same-date model rankings."""
 
+        if isinstance(self.signal_provider, PaperSignalProvider):
+            require_paper_source(self.reports_root, as_of, production_summary_path)
         self.init()
         summary = production_summary_path or (self.reports_root / as_of / "production_summary.json")
         execution_rule = "next_open"
@@ -348,6 +352,7 @@ class PaperTradingService:
             self.paper_root,
         )
 
+    @dated_operation("execute")
     def execute(self, as_of: str) -> PaperTradingExecutionResult:
         """Execute pending orders for exactly one authoritative trading-session open."""
 
@@ -391,6 +396,7 @@ class PaperTradingService:
             self.paper_root,
         )
 
+    @dated_operation("paper_report")
     def report(self, as_of: str) -> PaperTradingReportResult:
         """Publish a deterministic human-readable snapshot of all virtual accounts."""
 
@@ -419,6 +425,7 @@ class PaperTradingService:
         _atomic_write_text(report_path, _render_report(summary))
         return PaperTradingReportResult(as_of, report_path, summary_path, len(portfolios))
 
+    @dated_operation("paper_daily")
     def run_daily(
         self,
         as_of: str,
@@ -427,6 +434,7 @@ class PaperTradingService:
     ) -> PaperTradingDailyResult:
         """Execute prior T+1 orders, create today's targets, then publish a report."""
 
+        require_paper_source(self.reports_root, as_of, production_summary_path)
         execution = self.execute(as_of)
         rebalance = self.rebalance(as_of, production_summary_path=production_summary_path)
         report = self.report(as_of)

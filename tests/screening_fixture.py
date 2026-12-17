@@ -1,6 +1,7 @@
 """Small synthetic publication produced without market, account or provider access."""
 
 import json
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -16,7 +17,12 @@ from ashare_quant.utils.manifest import atomic_write_json
 
 
 def make_sources(
-    tmp_path: Path, n: int = 50, as_of: str = "20240102", run_id: str = "fixture_run"
+    tmp_path: Path,
+    n: int = 50,
+    as_of: str = "20240102",
+    run_id: str = "fixture_run",
+    *,
+    decision_stage: Callable[[], None] | None = None,
 ) -> None:
     """Publish n candidates, with one higher-scoring security filtered out."""
     root = tmp_path / "reports"
@@ -154,10 +160,13 @@ def make_sources(
     )
     for name in ("daily_report.md", "explanations.md", "decision_report.md"):
         (day / name).write_text("Synthetic report", encoding="utf-8")
+    if decision_stage is not None:
+        decision_stage()
     observation = root / "production_observation" / f"{as_of}.json"
     atomic_write_json(observation, common)
+    atomic_write_json(day / "summary.json", common)
     stages = {
-        "model_predict": ["predictions.parquet", "ranking.csv", "manifest.json"],
+        "model_predict": ["predictions.parquet", "ranking.csv", "manifest.json", "summary.json"],
         "strategy_candidates": ["candidates.csv", "candidates_manifest.json"],
         "research_report": ["research_summary.json", "daily_report.md"],
         "research_explain": ["explanations.json", "explanations.md"],

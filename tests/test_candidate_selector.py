@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from tests.publication_fixture import isolated_config
 
 from ashare_quant.cli import main
 from ashare_quant.config import load_settings
@@ -170,7 +171,7 @@ def test_candidate_manifest_and_summary_preserve_prediction_provenance(tmp_path:
     result = selector.select(AS_OF)
     report_dir = result.output_path.parent
     manifest = json.loads((report_dir / "candidates_manifest.json").read_text(encoding="utf-8"))
-    summary = json.loads((report_dir / "summary.json").read_text(encoding="utf-8"))
+    summary = json.loads((report_dir / "candidates_summary.json").read_text(encoding="utf-8"))
 
     assert manifest["artifact_name"] == "production_candidates"
     assert manifest["model_id"] == MODEL_ID
@@ -211,7 +212,7 @@ def test_strategy_candidates_cli_success_and_failure(tmp_path: Path, capsys) -> 
     candidate_fixture(tmp_path)
     arguments = [
         "--config",
-        "config/default.yaml",
+        isolated_config(tmp_path),
         "strategy",
         "--storage-root",
         str(tmp_path / "raw"),

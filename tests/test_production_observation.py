@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pandas as pd
+from tests.publication_fixture import isolated_config
 
 from ashare_quant.cli import main
 from ashare_quant.models.production_observation import ProductionObservationRecorder
@@ -54,7 +55,7 @@ def test_production_observation_cli(tmp_path: Path, capsys) -> None:
     exit_code = main(
         [
             "--config",
-            "config/default.yaml",
+            isolated_config(tmp_path),
             "models",
             "--reports-root",
             str(reports_root),

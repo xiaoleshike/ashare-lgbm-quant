@@ -57,12 +57,19 @@ def test_sources_match_full_pool_and_keep_both_times(tmp_path, n):
     assert _load(tmp_path) == result
 
 
-def test_successful_publication_can_omit_candidate_37(tmp_path):
+def test_replaced_publication_and_resealed_missing_candidate_37_both_fail(tmp_path):
     make_sources(tmp_path)
     path = _path(tmp_path, "decision.json")
     value = json.loads(path.read_text())
     value["stocks"].pop(36)
     atomic_write_json(path, value)
+    with pytest.raises(DataValidationError, match="SHA256"):
+        validate_production_publication(
+            reports_root=tmp_path / "reports", runs_root=tmp_path / "runs", as_of="20240102"
+        )
+    with pytest.raises(DataValidationError, match="SHA256"):
+        _load(tmp_path)
+    seal_sources(tmp_path)
     summary = validate_production_publication(
         reports_root=tmp_path / "reports",
         runs_root=tmp_path / "runs",
@@ -70,9 +77,6 @@ def test_successful_publication_can_omit_candidate_37(tmp_path):
         expected_run_id="fixture_run",
     )
     assert summary["candidate_count"] == 50
-    with pytest.raises(DataValidationError, match="SHA256"):
-        _load(tmp_path)
-    seal_sources(tmp_path)
     with pytest.raises(DataValidationError, match="candidate keys"):
         _load(tmp_path)
 

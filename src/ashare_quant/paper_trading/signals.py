@@ -12,6 +12,7 @@ from ashare_quant.config.settings import PaperPortfolioSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.inference import score_registered_model_range
 from ashare_quant.models.registry import ModelRegistry, RegisteredModel
+from ashare_quant.orchestration.publication_access import require_paper_source
 from ashare_quant.paper_trading.storage import file_sha256, payload_sha256
 
 type DataFrame = pd.DataFrame
@@ -51,6 +52,7 @@ class PaperSignalProvider:
     ) -> PaperSignal:
         """Return a frozen top-to-bottom ranking for one completed signal date."""
 
+        require_paper_source(self.reports_root, as_of, production_summary_path)
         production = _load_json(production_summary_path, "production summary")
         if str(production.get("as_of", "")) != as_of:
             raise DataValidationError("paper signal date differs from production summary date")

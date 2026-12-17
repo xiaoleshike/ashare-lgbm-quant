@@ -471,6 +471,7 @@ def _settings(
 
 def _paths(tmp_path: Path) -> PathSettings:
     return PathSettings(
+        runs=tmp_path / "runs",
         raw_data=tmp_path / "raw",
         processed_data=tmp_path / "processed",
         parquet_store=tmp_path / "raw",

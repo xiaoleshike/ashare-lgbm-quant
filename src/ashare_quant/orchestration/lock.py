@@ -163,6 +163,20 @@ def detect_production_lock_owner(
 
 
 @contextmanager
+def production_snapshot(runs_root: Path) -> Iterator[None]:
+    """Read under the existing writer's lock without creating it or altering owner bytes."""
+    path = configured_production_lock_path(runs_root)
+    if path.is_symlink():
+        raise ValueError("redirected production lock")
+    with path.open("rb") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ProductionLockError("production writer active; no snapshot taken") from exc
+        yield
+
+
+@contextmanager
 def production_lock(
     lock_path: Path = DEFAULT_PRODUCTION_LOCK_PATH,
     *,

@@ -10,7 +10,7 @@ from unittest.mock import Mock, create_autospec
 import pytest
 import yaml
 from scripts.reports import render_daily_research_report as daily
-from tests.screening_fixture import make_sources, seal_sources
+from tests.screening_fixture import make_sources
 from tests.screening_replies import fake_first, fake_second
 from tests.test_screening_api import NOW, fake_reply
 from tests.test_screening_enrichment import _write_day
@@ -20,11 +20,13 @@ from ashare_quant import cli
 from ashare_quant.config.settings import ScreeningPilot, ScreeningSettings, load_settings
 from ashare_quant.orchestration.lock import configured_production_lock_path, production_lock
 from ashare_quant.orchestration.production import ProductionPipelineResult
+from ashare_quant.orchestration.publication_access import report_owner
 from ashare_quant.research.screening import dispatch, service, worker
 from ashare_quant.research.screening.api import Client, screen_id
 from ashare_quant.research.screening.evidence import build_evidence
 from ashare_quant.research.screening.records import read_day
 from ashare_quant.research.screening.transport import ScreenError
+from ashare_quant.utils.manifest import atomic_write_json
 
 
 @pytest.mark.parametrize(("recover", "local"), [(False, False), (True, False), (False, True)])
@@ -59,8 +61,7 @@ def test_scheduled_screen_through_daily_report(tmp_path, monkeypatch, capsys, re
 
     def publish(production, as_of, **kwargs):
         assert as_of == day and not kwargs["dry_run"]
-        with production_lock(lock):
-            make_sources(tmp_path, 50, day, run)
+        with production_lock(lock) as held:
             if local:
                 keys = [dict(ts_code=f"{i:06d}.SZ", trade_date=day) for i in range(1, 51)]
                 _write_day(
@@ -84,8 +85,23 @@ def test_scheduled_screen_through_daily_report(tmp_path, monkeypatch, capsys, re
                     "daily_basic",
                     [dict(**key, turnover_rate=2.5, total_mv=200000.0) for key in keys],
                 )
-                production.decision_support.generate(day)
-                seal_sources(tmp_path, day, run)
+
+            def decision_stage():
+                atomic_write_json(
+                    manifest,
+                    dict(
+                        run_id=run,
+                        production_run_id=run,
+                        as_of=day,
+                        pipeline_type="production_daily",
+                        status="running",
+                        current_stage="research_decision",
+                    ),
+                )
+                with report_owner(held, paths.reports, day, paths.runs, run):
+                    production.decision_support.generate(day)
+
+            make_sources(tmp_path, 50, day, run, decision_stage=decision_stage if local else None)
         ref = SimpleNamespace(run_id=run, manifest_path=manifest)
         return ProductionPipelineResult(ref, "success", 0, day)
 

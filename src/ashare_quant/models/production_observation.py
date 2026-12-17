@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from ashare_quant.data.exceptions import DataValidationError
+from ashare_quant.orchestration.publication_access import dated_operation
 from ashare_quant.utils.manifest import atomic_write_json
 
 
@@ -30,6 +31,7 @@ class ProductionObservationRecorder:
     def __init__(self, reports_root: Path) -> None:
         self.reports_root = reports_root
 
+    @dated_operation("observation")
     def record(self, as_of: str) -> ProductionObservationResult:
         """Write one deterministic JSON observation for an existing report date."""
 

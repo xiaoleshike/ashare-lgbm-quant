@@ -10,4 +10,4 @@ Tushare units are preserved: `daily_basic.total_mv` is in CNY 10,000 and `daily.
 ashare-quant --config config/default.yaml strategy candidates --as-of 20260717
 ```
 
-The command writes `reports/YYYYMMDD/candidates.csv`, a compatibility `candidate.csv`, and `candidates_manifest.json`. It also extends the existing inference `summary.json` with candidate and exclusive filter-reason counts. Candidate `rank` is recomputed after filtering while preserving prediction-score order and using `ts_code` as the deterministic tie-breaker.
+The command writes `reports/YYYYMMDD/candidates.csv`, a compatibility `candidate.csv`, and `candidates_manifest.json`. The enriched copy with candidate and exclusive filter-reason counts is `candidates_summary.json`; inference retains its original `summary.json`. Historical closed-loop receipts with only two candidate files retain their original inventory. Do not regenerate these files in an already published directory. Candidate `rank` is recomputed after filtering while preserving prediction-score order and using `ts_code` as the deterministic tie-breaker.

@@ -10,7 +10,7 @@ from tests.screening_fixture import seal_sources
 from tests.screening_replies import fake_first, fake_second
 from tests.test_screening_api import NOW, fake_reply
 from tests.test_screening_financial import _write
-from tests.test_screening_projection import DAY, _inputs
+from tests.test_screening_projection import DAY, _inputs, _seal_fixture
 
 from ashare_quant.config import settings as config
 from ashare_quant.data.exceptions import DataValidationError
@@ -72,16 +72,15 @@ def test_two_round_requests_are_identical_and_notes_are_frozen(tmp_path, monkeyp
     _write(raw, "income", **values, n_income=20)
     _write(raw, "cashflow", **values, n_cashflow_act=30)
     _write(raw, "balancesheet", **values, total_liab=25, total_assets=100)
-    InvestmentDecisionSupport(**args, freeze_screening=True).generate(DAY)
-    seal_sources(tmp_path)
+    original_decision = InvestmentDecisionSupport(**args, freeze_screening=True).generate(DAY)
+    _seal_fixture(tmp_path, original_decision)
     original = build_evidence(settings, DAY, run_id)
     assert "local_review" not in original.model_dump()
-    path = (
-        InvestmentDecisionSupport(**args, freeze_screening=True, local_cards=True)
-        .generate(DAY)
-        .json_path
+    decision = InvestmentDecisionSupport(**args, freeze_screening=True, local_cards=True).generate(
+        DAY
     )
-    seal_sources(tmp_path)
+    _seal_fixture(tmp_path, decision)
+    path = settings.paths.reports / DAY / "decision.json"
     batch = build_evidence(settings, DAY, run_id)
     assert original.source_hashes["decision.json"] != batch.source_hashes["decision.json"]
     assert screen_id(opts, original) == screen_id(opts, batch)

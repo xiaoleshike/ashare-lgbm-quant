@@ -11,6 +11,7 @@ import pandas as pd
 
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.monitoring.schemas import MonitoringSources
+from ashare_quant.orchestration.publication_access import require_report_source
 
 type DataFrame = pd.DataFrame
 
@@ -25,6 +26,7 @@ def validate_monitoring_sources(
     """Load and bind production artifacts without touching labels or model code."""
 
     _validate_date(as_of)
+    require_report_source(reports_root, as_of)
     report_dir = reports_root / as_of
     summary_path = report_dir / "production_summary.json"
     predictions_path = report_dir / "predictions.parquet"

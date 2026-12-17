@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from ashare_quant.config.settings import ResearchAgentSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.shadow.storage import canonical_payload_hash
+from ashare_quant.orchestration.publication_access import dated_operation, require_report_source
 from ashare_quant.research.agent.adapters import LLMAdapter, build_adapter
 from ashare_quant.research.agent.collector import collect_artifacts
 from ashare_quant.research.agent.configuration import (
@@ -61,6 +62,7 @@ class ResearchAgentService:
         self.adapter_factory = adapter_factory
         self.sleeper = sleeper
 
+    @dated_operation("research_agent")
     def generate(self, as_of: str) -> ResearchAgentResult:
         """Collect, summarize, validate, and atomically publish one report."""
 
@@ -172,6 +174,7 @@ class ResearchAgentService:
 
         output_dir = self.output_dir(as_of)
         try:
+            require_report_source(self.reports_root, as_of)
             collected = collect_artifacts(self.reports_root, as_of)
             context = build_research_context(
                 collected,

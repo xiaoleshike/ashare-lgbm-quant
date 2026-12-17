@@ -23,6 +23,7 @@ from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.feature_lists import feature_list_hash
 from ashare_quant.models.registry import ModelRegistry, RegisteredModel
 from ashare_quant.orchestration.freshness import GateResult
+from ashare_quant.orchestration.publication_access import dated_operation
 from ashare_quant.utils.manifest import (
     atomic_write_json,
     config_hash,
@@ -93,6 +94,7 @@ class ProductionInferenceEngine:
         self.freshness = freshness
         self._model_loader = model_loader or _load_lightgbm_model
 
+    @dated_operation("predict")
     def predict(self, as_of: str) -> InferenceResult:
         """Score only model-universe rows from one explicitly requested session."""
 

@@ -533,6 +533,8 @@ class FakeServices:
             }
         )
         candidates.to_csv(output, index=False)
+        candidates.to_csv(output.parent / "candidate.csv", index=False)
+        (output.parent / "candidates_summary.json").write_text("{}\n", encoding="utf-8")
         (output.parent / "candidates_manifest.json").write_text("{}\n", encoding="utf-8")
         return CandidateSelectionResult(as_of, "champion-1", 2, 2, {}, output, candidates)
 

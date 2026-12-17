@@ -7,9 +7,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.datasets import ALL_DATASETS, get_dataset_spec
+from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.storage import ParquetDataStore
 from ashare_quant.orchestration.production import ProductionPipelineResult
 from ashare_quant.orchestration.publication import REQUIRED_REPORT_ARTIFACTS
@@ -21,6 +23,7 @@ from ashare_quant.orchestration.run_manifest import (
 from ashare_quant.orchestration.scheduler import (
     FullDataUpdateScheduler,
     ProductionScheduler,
+    latest_completed_trading_date,
     resolve_automatic_production_date,
 )
 from ashare_quant.utils.manifest import atomic_write_json
@@ -56,6 +59,10 @@ def test_automatic_date_does_not_run_before_market_data_ready(tmp_path: Path) ->
 
 def test_non_trading_day_skips_without_falling_back(tmp_path: Path) -> None:
     store = calendar_store(tmp_path, ("20260724",))
+    store.write(
+        get_dataset_spec("trade_cal"),
+        pd.DataFrame([{"exchange": "SSE", "cal_date": "20260725", "is_open": 0}]),
+    )
     pipeline = FakePipeline(tmp_path)
     scheduler = make_scheduler(
         tmp_path,
@@ -73,6 +80,88 @@ def test_non_trading_day_skips_without_falling_back(tmp_path: Path) -> None:
     invocation = read_json(result.invocation_manifest)
     assert invocation["skipped"] is True
     assert invocation["pipeline_run_id"] is None
+
+
+def test_unknown_calendar_day_cannot_look_like_a_legal_skip(tmp_path: Path) -> None:
+    store = calendar_store(tmp_path, ("20260724", "20260727"))
+    pipeline = FakePipeline(tmp_path)
+    result = make_scheduler(
+        tmp_path, store, pipeline, now=datetime(2026, 7, 25, 12, tzinfo=UTC)
+    ).run(None)
+    assert result.status == "failed" and result.exit_code != 0 and not pipeline.calls
+    assert "CALENDAR_UNVERIFIED" in str(read_json(result.invocation_manifest)["error_message"])
+
+
+def test_other_exchange_is_not_sse_calendar_evidence(tmp_path: Path) -> None:
+    store = calendar_store(tmp_path, ("20260724",))
+    store.write(
+        get_dataset_spec("trade_cal"),
+        pd.DataFrame([{"exchange": "SZSE", "cal_date": "20260727", "is_open": 1}]),
+    )
+    pipeline = FakePipeline(tmp_path)
+    result = make_scheduler(
+        tmp_path, store, pipeline, now=datetime(2026, 7, 27, 12, tzinfo=UTC)
+    ).run(None)
+    assert result.status == "failed" and not pipeline.calls
+
+
+def test_full_update_does_not_silently_roll_past_a_calendar_hole(tmp_path: Path) -> None:
+    store = calendar_store(tmp_path, ("20260723", "20260727"))
+    with pytest.raises(DataValidationError, match="CALENDAR_UNVERIFIED"):
+        latest_completed_trading_date(
+            store, "Asia/Shanghai", now=datetime(2026, 7, 25, 1, tzinfo=UTC)
+        )
+
+
+@pytest.mark.parametrize("flags", [[], [None], [2], [1, 1], [1, 0]])
+def test_unknown_or_duplicate_calendar_fails_before_pipeline(tmp_path, monkeypatch, flags):
+    store = ParquetDataStore(tmp_path / "raw")
+    calendar = pd.DataFrame(
+        {"exchange": ["SSE"] * len(flags), "cal_date": ["20260724"] * len(flags), "is_open": flags}
+    )
+    monkeypatch.setattr(store, "read_dataset", lambda *a, **kw: calendar)
+    pipeline = FakePipeline(tmp_path)
+    scheduler = make_scheduler(tmp_path, store, pipeline, now=datetime(2026, 7, 24, 12, tzinfo=UTC))
+    result = scheduler.run(None)
+    assert result.exit_code == 2 and "CALENDAR_UNVERIFIED" in result.error_message
+    assert not pipeline.calls
+
+
+def test_full_update_crosses_explicit_closures_only_until_local_close(tmp_path):
+    store = calendar_store(tmp_path, ("20251231", "20260105"))
+    store.write(
+        get_dataset_spec("trade_cal"),
+        pd.DataFrame(
+            [
+                {"exchange": "SSE", "cal_date": date, "is_open": 0}
+                for date in ("20260101", "20260102", "20260103", "20260104")
+            ]
+        ),
+    )
+    close = datetime(2026, 1, 5, 7, tzinfo=UTC)
+    assert (
+        latest_completed_trading_date(store, "Asia/Shanghai", now=close.replace(hour=6, minute=59))
+        == "20251231"
+    )
+    assert latest_completed_trading_date(store, "Asia/Shanghai", now=close) == "20260105"
+
+
+def test_retry_cannot_overwrite_evidence_from_first_attempt(tmp_path):
+    store = calendar_store(tmp_path, ("20260724",))
+    pipeline = FakePipeline(tmp_path, fail=True)
+    scheduler = make_scheduler(tmp_path, store, pipeline, now=datetime(2026, 7, 24, 12, tzinfo=UTC))
+    scheduler.settings.production.scheduler.max_pipeline_attempts = 2
+
+    def partial(_):
+        folder = tmp_path / "reports" / "20260724"
+        folder.mkdir(parents=True)
+        (folder / "summary.json").touch()
+
+    scheduler._sleeper = partial
+    result = scheduler.run(None)
+    assert result.status == "failed" and "PUBLICATION_INCOMPLETE" in result.error_message
+    assert pipeline.calls == [("20260724", False)]
+    assert len(read_json(result.invocation_manifest)["attempts"]) == 2
 
 
 def test_explicit_as_of_preserves_requested_date_without_auto_replacement(
@@ -112,7 +201,7 @@ def test_existing_valid_publication_is_skipped(tmp_path: Path) -> None:
     assert pipeline.calls == []
 
 
-def test_failed_summary_is_not_treated_as_success(tmp_path: Path) -> None:
+def test_failed_summary_is_neither_success_nor_permission_to_overwrite(tmp_path: Path) -> None:
     store = calendar_store(tmp_path, ("20260724",))
     publish_completed_run(tmp_path, "20260724", "failed-run", status="failed")
     pipeline = FakePipeline(tmp_path)
@@ -125,8 +214,12 @@ def test_failed_summary_is_not_treated_as_success(tmp_path: Path) -> None:
 
     result = scheduler.run(None)
 
-    assert result.status == "success"
-    assert pipeline.calls == [("20260724", False)]
+    assert result.status == "failed"
+    assert "not successful" in (result.error_message or "")
+    assert pipeline.calls == []
+    assert (
+        read_json(tmp_path / "reports/20260724/production_summary.json")["run_id"] == "failed-run"
+    )
 
 
 def test_scheduler_manifest_records_systemd_context(tmp_path: Path, monkeypatch) -> None:

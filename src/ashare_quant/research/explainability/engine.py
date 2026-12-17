@@ -19,6 +19,7 @@ from ashare_quant.config.settings import ExplainabilitySettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.feature_lists import feature_list_hash
 from ashare_quant.models.registry import ModelRegistry, RegisteredModel
+from ashare_quant.orchestration.publication_access import dated_operation
 from ashare_quant.research.explainability.contributions import (
     ContributionMatrix,
     ExplainableModel,
@@ -67,6 +68,7 @@ class ExplainabilityEngine:
         self._model_loader = model_loader or _load_model
         self._contribution_provider = contribution_provider or compute_tree_contributions
 
+    @dated_operation("explain")
     def explain(self, as_of: str) -> ExplainabilityResult:
         """Generate JSON and Markdown without modifying scores or candidate ranks."""
 

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from tests.publication_fixture import isolated_config
 
 from ashare_quant.cli import main
 from ashare_quant.config.settings import DecisionSupportSettings
@@ -120,7 +121,7 @@ def test_decision_support_cli_success_and_failure(tmp_path: Path, monkeypatch, c
     monkeypatch.setattr("ashare_quant.cli.InvestmentDecisionSupport", SuccessfulSupport)
     arguments = [
         "--config",
-        "config/default.yaml",
+        isolated_config(tmp_path),
         "research",
         "--storage-root",
         str(tmp_path / "raw"),

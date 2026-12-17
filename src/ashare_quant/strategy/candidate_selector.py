@@ -17,6 +17,7 @@ import pandas as pd
 from ashare_quant.config.settings import CandidateSelectionSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.security_identity import SecurityIdentityResolver
+from ashare_quant.orchestration.publication_access import dated_operation
 from ashare_quant.utils.manifest import atomic_write_json, config_hash, current_git_info
 
 type DataFrame = pd.DataFrame
@@ -64,6 +65,7 @@ class CandidateSelector:
         self.settings = settings
         self.identity_resolver = identity_resolver
 
+    @dated_operation("candidates")
     def select(self, as_of: str) -> CandidateSelectionResult:
         """Filter and rank one existing production prediction artifact."""
 
@@ -147,9 +149,9 @@ class CandidateSelector:
             staging = Path(temporary)
             candidates.to_csv(staging / "candidates.csv", index=False)
             candidates.to_csv(staging / "candidate.csv", index=False)
-            atomic_write_json(staging / "summary.json", summary)
+            atomic_write_json(staging / "candidates_summary.json", summary)
             atomic_write_json(staging / "candidates_manifest.json", manifest)
-            for filename in ("candidates.csv", "candidate.csv", "summary.json"):
+            for filename in ("candidates.csv", "candidate.csv", "candidates_summary.json"):
                 os.replace(staging / filename, report_dir / filename)
             os.replace(
                 staging / "candidates_manifest.json",

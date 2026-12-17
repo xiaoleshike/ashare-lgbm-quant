@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from tests.publication_fixture import isolated_config
 
 from ashare_quant.cli import main
 from ashare_quant.config.settings import ExplainabilitySettings
@@ -196,7 +197,7 @@ def test_research_explain_cli_success_and_failure(tmp_path: Path, monkeypatch, c
     monkeypatch.setattr("ashare_quant.cli.ExplainabilityEngine", SuccessfulEngine)
     arguments = [
         "--config",
-        "config/default.yaml",
+        isolated_config(tmp_path),
         "research",
         "--processed-root",
         str(tmp_path / "processed"),

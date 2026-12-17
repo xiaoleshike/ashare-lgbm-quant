@@ -14,6 +14,7 @@ import pandas as pd
 
 from ashare_quant.config.settings import DailyResearchReportSettings
 from ashare_quant.data.exceptions import DataValidationError
+from ashare_quant.orchestration.publication_access import dated_operation
 from ashare_quant.utils.manifest import atomic_write_json
 
 type DataFrame = pd.DataFrame
@@ -47,6 +48,7 @@ class DailyResearchReportGenerator:
         self.reports_root = reports_root
         self.settings = settings
 
+    @dated_operation("report")
     def generate(self, as_of: str) -> DailyReportResult:
         """Generate deterministic Markdown and JSON for one candidate date."""
 

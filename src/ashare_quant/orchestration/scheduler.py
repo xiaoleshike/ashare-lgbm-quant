@@ -26,7 +26,10 @@ from ashare_quant.orchestration.lock import (
     production_lock,
 )
 from ashare_quant.orchestration.production import ProductionPipelineResult
-from ashare_quant.orchestration.publication import validate_production_publication
+from ashare_quant.orchestration.publication import (
+    guard_publication,
+    validate_production_publication,
+)
 from ashare_quant.orchestration.run_manifest import (
     DEFAULT_RUNS_ROOT,
     create_run,
@@ -238,19 +241,6 @@ class ProductionScheduler:
             resolved = decision.resolved_as_of
             if resolved is None:
                 raise AssertionError("run decision must include resolved_as_of")
-            if (
-                self.settings.production.scheduler.skip_if_already_successful
-                and _has_valid_existing_publication(self.reports_root, self.runs_root, resolved)
-            ):
-                invocation.finish("skipped", skipped_reason="already_successful")
-                return SchedulerResult(
-                    "skipped",
-                    0,
-                    invocation.invocation_id,
-                    invocation.path,
-                    resolved,
-                    skipped_reason="already_successful",
-                )
         else:
             resolved = requested_as_of
             invocation.resolve(resolved)
@@ -258,6 +248,22 @@ class ProductionScheduler:
         attempts = self.settings.production.scheduler.max_pipeline_attempts
         for attempt in range(1, attempts + 1):
             try:
+                if not dry_run and guard_publication(
+                    self.reports_root,
+                    self.runs_root,
+                    resolved,
+                    allow_skip=requested_as_of is None
+                    and self.settings.production.scheduler.skip_if_already_successful,
+                ):
+                    invocation.finish("skipped", skipped_reason="already_successful")
+                    return SchedulerResult(
+                        "skipped",
+                        0,
+                        invocation.invocation_id,
+                        invocation.path,
+                        resolved,
+                        skipped_reason="already_successful",
+                    )
                 result = self.pipeline.run(
                     resolved,
                     dry_run=dry_run,
@@ -367,6 +373,7 @@ class FullDataUpdateScheduler:
                 self.raw_store,
                 self.settings.production.timezone,
                 now=trigger,
+                exchange=self.settings.data.calendar_exchange,
             )
             invocation.resolve(as_of)
             with production_lock(self.lock_path, command="ashare-quant pipeline full-update"):
@@ -481,8 +488,8 @@ def resolve_automatic_production_date(
     timezone = ZoneInfo(settings.production.timezone)
     local_now = now.astimezone(timezone)
     today = local_now.strftime("%Y%m%d")
-    open_dates = _open_trade_dates(store)
-    if today not in open_dates:
+    flags = calendar_flags(store, settings.data.calendar_exchange, today, today)
+    if not _require_flag(flags, today):
         return ScheduleDecision("skipped", None, "non_trading_day")
     ready_time = time.fromisoformat(settings.production.market_data_ready_time)
     if local_now.time().replace(tzinfo=None) < ready_time:
@@ -495,6 +502,7 @@ def latest_completed_trading_date(
     timezone: str,
     *,
     now: datetime,
+    exchange: str = "SSE",
 ) -> str:
     """Return the latest trade_cal session completed by the current local time."""
 
@@ -502,35 +510,35 @@ def latest_completed_trading_date(
     cutoff_date = local_now.date()
     if local_now.time().replace(tzinfo=None) < time(15, 0):
         cutoff_date -= timedelta(days=1)
-    cutoff = cutoff_date.strftime("%Y%m%d")
-    dates = sorted(date for date in _open_trade_dates(store) if date <= cutoff)
-    if not dates:
-        raise DataValidationError("trade_cal contains no completed trading session")
-    return dates[-1]
+    flags = calendar_flags(store, exchange, None, cutoff_date.strftime("%Y%m%d"))
+    # Only explicitly closed days permit stepping back. Never jump across a hole.
+    while not _require_flag(flags, cutoff_date.strftime("%Y%m%d")):
+        cutoff_date -= timedelta(days=1)
+    return cutoff_date.strftime("%Y%m%d")
 
 
-def _open_trade_dates(store: ParquetDataStore) -> set[str]:
-    calendar = store.read_dataset(get_dataset_spec("trade_cal"))
-    required = {"cal_date", "is_open"}
-    if calendar.empty or not required.issubset(calendar.columns):
-        raise DataValidationError("trade_cal with cal_date and is_open is required")
-    return set(calendar.loc[calendar["is_open"].astype(int).eq(1), "cal_date"].astype(str))
-
-
-def _has_valid_existing_publication(
-    reports_root: Path,
-    runs_root: Path,
-    as_of: str,
-) -> bool:
-    try:
-        validate_production_publication(
-            reports_root=reports_root,
-            runs_root=runs_root,
-            as_of=as_of,
+def calendar_flags(
+    store: ParquetDataStore, exchange: str, start: str | None, end: str
+) -> dict[str, bool | None]:
+    """Retain explicit closures separately from missing, duplicate or invalid evidence."""
+    calendar = store.read_dataset(get_dataset_spec("trade_cal"), start_date=start, end_date=end)
+    if not {"exchange", "cal_date", "is_open"}.issubset(calendar.columns):
+        return {}
+    selected = calendar.loc[calendar["exchange"].eq(exchange), ["cal_date", "is_open"]]
+    flags: dict[str, bool | None] = {}
+    for day, value in selected.itertuples(index=False, name=None):
+        token = str(value)
+        flags[day] = (
+            None if day in flags or token not in {"0", "1", "0.0", "1.0"} else token in {"1", "1.0"}
         )
-    except DataValidationError:
-        return False
-    return True
+    return flags
+
+
+def _require_flag(flags: dict[str, bool | None], day: str) -> bool:
+    flag = flags.get(day)
+    if flag is None:
+        raise DataValidationError(f"CALENDAR_UNVERIFIED: no unique valid trade_cal row for {day}")
+    return flag
 
 
 def _is_transient_error(message: str | None) -> bool:

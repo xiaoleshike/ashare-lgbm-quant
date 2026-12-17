@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 from ashare_quant.data.exceptions import DataValidationError
+from ashare_quant.orchestration.publication_seal import DAILY_REPORTS, verify_report_seal
 
 REQUIRED_REPORT_ARTIFACTS = (
     "predictions.parquet",
@@ -41,7 +44,7 @@ def validate_production_publication(
             f"production summary date mismatch: expected={as_of} actual={summary.get('as_of')}"
         )
     run_id = summary.get("run_id")
-    if not isinstance(run_id, str) or not run_id:
+    if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", run_id):
         raise DataValidationError("production summary has no run_id")
     if expected_run_id is not None and run_id != expected_run_id:
         raise DataValidationError(
@@ -75,8 +78,99 @@ def validate_production_publication(
         str(path) for path in artifact_paths if not isinstance(path, str) or not Path(path).exists()
     )
     if missing:
-        raise DataValidationError(f"production publication has missing artifacts: {missing}")
+        raise DataValidationError(
+            f"PUBLICATION_INCOMPLETE: production publication has missing artifacts: {missing}"
+        )
+    verify_report_seal(
+        reports_root,
+        summary,
+        manifest,
+        in_progress=not require_successful_run and expected_run_id == run_id,
+    )
     return summary
+
+
+def publication_footprint(reports_root: Path, as_of: str) -> bool:
+    """Recognize a partial generation even if the formal summary never committed."""
+    folder = reports_root / as_of
+    paths = [
+        *(folder / name for names in DAILY_REPORTS.values() for name in names),
+        folder / "candidate.csv",
+        folder / "candidates_summary.json",
+        folder / "closed_loop",
+        folder / "closed_loop_manifest.json",
+        reports_root / "production_observation" / f"{as_of}.json",
+        reports_root / "paper_trading_daily" / as_of,
+        reports_root / "shadow_predictions" / as_of,
+    ]
+    return (
+        folder.is_symlink()
+        or any(p.exists() or p.is_symlink() for p in paths)
+        or any(folder.glob(".production_summary.*.pending.json"))
+    )
+
+
+def _was_published(runs_root: Path, as_of: str) -> bool:
+    # A manual backfill can have a different run folder date. A missing report
+    # tree must not authorize creating a second generation over frozen orders.
+    for path in runs_root.glob("[0-9]*/*/manifest.json"):
+        run = _read_json(path, "pipeline run")
+        if (
+            run.get("pipeline_type") == "production_daily"
+            and run.get("as_of") == as_of
+            and (
+                run.get("status") == "success"
+                or any(
+                    stage.get("name") in DAILY_REPORTS and stage.get("status") == "success"
+                    for stage in run.get("stages", [])
+                )
+            )
+            and "--dry-run" not in run.get("command", "")
+        ):
+            return True
+    return False
+
+
+def check_publication_paths(root: Path, day: str) -> None:
+    """Reject redirected dated outputs before running any producer, even on a new day."""
+    if not re.fullmatch("[0-9]{8}", day):
+        raise DataValidationError("as_of must be YYYYMMDD")
+    try:
+        date.fromisoformat(day)
+    except ValueError as exc:
+        raise DataValidationError("invalid publication date") from exc
+    if (root / day).is_symlink():
+        raise DataValidationError("PUBLICATION_PROTECTED: redirected report directory")
+    for folder in (
+        "production_observation",
+        "paper_trading_daily",
+        "shadow_predictions",
+        "model_monitor",
+        "research_agent",
+        "governance",
+    ):
+        parent = root / folder
+        target = parent / (f"{day}.json" if folder == "production_observation" else day)
+        if parent.is_symlink() or target.is_symlink():
+            raise DataValidationError(f"PUBLICATION_PROTECTED: redirected output {target}")
+
+
+def guard_publication(
+    reports_root: Path, runs_root: Path, as_of: str, *, allow_skip: bool = False
+) -> bool:
+    """Never interpret invalid prior evidence as permission to write a generation."""
+    check_publication_paths(reports_root, as_of)
+    if not publication_footprint(reports_root, as_of):
+        if _was_published(runs_root, as_of):
+            raise DataValidationError(f"PUBLICATION_INCOMPLETE: prior successful run for {as_of}")
+        return False
+    path = reports_root / as_of / "production_summary.json"
+    if not path.is_file():
+        raise DataValidationError(f"PUBLICATION_INCOMPLETE: partial production output for {as_of}")
+    validate_production_publication(reports_root=reports_root, runs_root=runs_root, as_of=as_of)
+    if allow_skip:
+        return True
+    raise DataValidationError(f"PUBLICATION_PROTECTED: production already published for {as_of}")
 
 
 def _find_run_manifest(runs_root: Path, run_id: str) -> Path:

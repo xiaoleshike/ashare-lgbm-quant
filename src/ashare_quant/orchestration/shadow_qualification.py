@@ -1,0 +1,261 @@
+"""Independent, explicitly reviewed qualification of a conflict-day Shadow bundle."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ashare_quant.backtest.continuous_source import file_hash, payload_hash
+from ashare_quant.config.settings import AppSettings
+from ashare_quant.data.economic_event_sources import publish, validate_envelope
+from ashare_quant.data.exceptions import DataValidationError
+from ashare_quant.orchestration import publication_incidents
+from ashare_quant.orchestration.lock import production_snapshot
+from ashare_quant.orchestration.shadow_publication_evidence import reconstruct
+
+type Record = dict[str, Any]
+KIND = "shadow_publication_qualification"
+CONTRACT = KIND + "_v1"
+_APPROVE = "APPROVE_SHADOW_FOR_OBSERVATION"
+
+
+class _Decision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    proposal_hash: str = Field(pattern="^[0-9a-f]{64}$")
+    decision: Literal["APPROVE_SHADOW_FOR_OBSERVATION", "REQUIRE_MORE_EVIDENCE", "REJECT_SHADOW"]
+    reviewed_by: str = Field(min_length=1)
+    review_reason: str = Field(min_length=1)
+    acknowledge_dirty_source: bool
+
+
+def _require(ok: bool, code: str) -> None:
+    if not ok:
+        raise DataValidationError(f"SHADOW_QUALIFICATION_{code}")
+
+
+def _unique(pairs: list[tuple[str, object]]) -> Record:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise DataValidationError("SHADOW_QUALIFICATION_INVALID: duplicate JSON key")
+    return result
+
+
+def read_qualification_object(path: Path) -> Record:
+    """Apply the same unambiguous JSON rules to supplied and persisted decisions."""
+    value = json.loads(path.read_bytes(), object_pairs_hook=_unique)
+    if not isinstance(value, dict):
+        raise DataValidationError("SHADOW_QUALIFICATION_INVALID: expected JSON object")
+    return value
+
+
+def _producer() -> str:
+    base = Path(__file__).parents[1]
+    files = (
+        "orchestration/shadow_qualification.py",
+        "orchestration/shadow_publication_evidence.py",
+        "orchestration/publication_incidents.py",
+        "orchestration/publication.py",
+        "orchestration/publication_seal.py",
+        "orchestration/lock.py",
+        "orchestration/scheduler.py",
+        "data/economic_event_sources.py",
+        "backtest/continuous_source.py",
+        "models/inference.py",
+        "models/registry.py",
+        "models/feature_lists.py",
+        "models/shadow/storage.py",
+        "models/shadow/schemas.py",
+        "models/shadow/service.py",
+        "models/shadow/scoring.py",
+        "models/shadow/ensemble.py",
+        "monitoring/performance_observation/lineage.py",
+        "monitoring/performance_observation/validation.py",
+        "monitoring/performance_observation/historical_source.py",
+        "monitoring/performance_observation/timing.py",
+    )
+    return payload_hash({name: file_hash(base / name) for name in files})
+
+
+@contextmanager
+def _snapshot(settings: AppSettings) -> Iterator[None]:
+    try:
+        with production_snapshot(settings.paths.runs):
+            yield
+    except (OSError, KeyError, IndexError, ValueError, TypeError, AttributeError) as exc:
+        raise DataValidationError(f"SHADOW_QUALIFICATION_INVALID: {exc}") from exc
+
+
+def _registry(settings: AppSettings, kind: str) -> Path:
+    _require(kind in (KIND, publication_incidents.KIND), "PARENT_KIND")
+    path = settings.paths.reports / (kind + "s")
+    _require(not path.is_symlink(), "REDIRECTED")
+    return path
+
+
+def _check_path(settings: AppSettings, path: Path, kind: str) -> None:
+    _require(
+        path.parent.absolute() == _registry(settings, kind).absolute()
+        and bool(re.fullmatch(kind + "_[0-9a-f]{24}", path.name))
+        and not path.is_symlink()
+        and not (path / "manifest.json").is_symlink(),
+        "SOURCE_PATH",
+    )
+
+
+def _derive(
+    settings: AppSettings, parent: Path, kind: str, pin: str, body: Record
+) -> tuple[Record, Record]:
+    _check_path(settings, parent, kind)
+    _require(file_hash(parent / "manifest.json") == pin, "PARENT_HASH")
+    _require(set(body) == {"decisions"} and isinstance(body["decisions"], list), "DECISIONS")
+    implementation = _producer()
+    decision = None
+    if kind == publication_incidents.KIND:
+        _require(not body["decisions"], "PROPOSAL_ONLY")
+        incident = publication_incidents.validate_incident(settings, parent)
+        facts = reconstruct(settings, incident)
+        facts.update(
+            contract=CONTRACT,
+            implementation_hash=implementation,
+            incident_id=parent.name,
+            incident_manifest_sha256=pin,
+            incident_hash=incident["incident_hash"],
+        )
+        facts["proposal_hash"] = payload_hash(facts)
+        status = "PENDING_HUMAN_REVIEW"
+    else:
+        # Only one review layer. Never recurse through a chain of decisions.
+        facts = _verify(settings, parent, proposal_only=True)["proposal.json"]
+        _require(len(body["decisions"]) == 1, "ONE_DECISION_REQUIRED")
+        signed = _Decision.model_validate(body["decisions"][0])
+        _require(signed.proposal_hash == facts["proposal_hash"], "WRONG_PROPOSAL")
+        approved = signed.decision == _APPROVE
+        _require(
+            not approved or not facts["git_dirty"] or signed.acknowledge_dirty_source,
+            "DIRTY_SOURCE_ACK_REQUIRED",
+        )
+        decision = signed.model_dump()
+        status = "QUALIFIED_FOR_OBSERVATION_ONLY" if approved else signed.decision
+    decision_hash = payload_hash(decision) if decision else None
+    logical = dict(
+        contract=CONTRACT,
+        parent_kind=kind,
+        parent_id=parent.name,
+        parent_manifest_sha256=pin,
+        implementation_hash=implementation,
+        proposal_hash=facts["proposal_hash"],
+        decision_hash=decision_hash,
+    )
+    summary = dict(
+        signal_date=facts["signal_date"],
+        proposal_hash=facts["proposal_hash"],
+        decision_hash=decision_hash,
+        status=status,
+        qualified_for_observation=status == "QUALIFIED_FOR_OBSERVATION_ONLY",
+        production_recovery_authorized=False,
+        observation_write_authorized=False,
+        execution_authorized=False,
+        paper_authorized=False,
+        promotion_authorized=False,
+    )
+    blank = dict(
+        proposal_hash=facts["proposal_hash"],
+        decision=None,
+        reviewed_by=None,
+        review_reason=None,
+        acknowledge_dirty_source=False,
+    )
+    objects = {
+        "proposal.json": facts,
+        "summary.json": summary,
+        "decisions.json": {"decisions": [decision] if decision else []},
+        "review_template.json": {"decisions": [] if decision else [blank]},
+    }
+    return logical, objects
+
+
+def _verify(settings: AppSettings, path: Path, *, proposal_only: bool = False) -> Record:
+    _require(
+        not path.is_symlink() and all(p.is_file() and not p.is_symlink() for p in path.iterdir()),
+        "FILES",
+    )
+    manifest = read_qualification_object(path / "manifest.json")
+    _require(
+        set(manifest)
+        == {
+            "schema_version",
+            "artifact_type",
+            "artifact_id",
+            "status",
+            "logical_identity",
+            "locators",
+            "artifact_hashes",
+        }
+        and type(manifest["schema_version"]) is int
+        and manifest == validate_envelope(path, KIND),
+        "MANIFEST",
+    )
+    key = manifest["logical_identity"]
+    kind = key["parent_kind"]
+    if proposal_only:
+        _require(kind == publication_incidents.KIND, "REVIEW_IS_NOT_A_PROPOSAL")
+    parent = _registry(settings, kind) / key["parent_id"]
+    _require(parent.name == key["parent_id"], "PARENT_ID")
+    logical, objects = _derive(
+        settings,
+        parent,
+        kind,
+        key["parent_manifest_sha256"],
+        read_qualification_object(path / "decisions.json"),
+    )
+    _require(
+        key == logical
+        and manifest["locators"] == {}
+        and set(manifest["artifact_hashes"]) == set(objects)
+        and all(
+            payload_hash(read_qualification_object(path / name)) == payload_hash(value)
+            for name, value in objects.items()
+        ),
+        "RECONSTRUCTION_MISMATCH",
+    )
+    return objects
+
+
+def _publish(settings: AppSettings, parent: Path, kind: str, pin: str, body: Record) -> Path:
+    with _snapshot(settings):
+        logical, objects = _derive(settings, parent, kind, pin, body)
+        return publish(
+            _registry(settings, KIND),
+            KIND,
+            logical,
+            {},
+            {},
+            objects,
+            lambda stage: _verify(settings, stage),
+        )
+
+
+def propose(settings: AppSettings, incident: Path, incident_sha256: str) -> Path:
+    """Create an unsigned proposal only from an exact registered incident."""
+    return _publish(
+        settings, incident, publication_incidents.KIND, incident_sha256, {"decisions": []}
+    )
+
+
+def review(settings: AppSettings, proposal: Path, proposal_sha256: str, body: Record) -> Path:
+    """Record one supplied human decision without touching the proposal or production."""
+    return _publish(settings, proposal, KIND, proposal_sha256, body)
+
+
+def validate_qualification(settings: AppSettings, artifact: Path) -> Record:
+    """Rebuild from the incident and original sources under the same shared lock."""
+    with _snapshot(settings):
+        _check_path(settings, artifact, KIND)
+        summary: Record = _verify(settings, artifact)["summary.json"]
+        return summary

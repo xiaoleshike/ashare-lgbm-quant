@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pandas as pd
+from tests.publication_fixture import isolated_config
 
 from ashare_quant.cli import main
 from ashare_quant.config.settings import DailyResearchReportSettings
@@ -86,7 +87,7 @@ def test_research_report_cli_success_and_missing_candidate_failure(tmp_path: Pat
     report_fixture(tmp_path)
     arguments = [
         "--config",
-        "config/default.yaml",
+        isolated_config(tmp_path),
         "research",
         "--storage-root",
         str(tmp_path / "raw"),
