@@ -602,8 +602,13 @@ Calendar and suspension checks also use projected batches and SQL joins.
 batches, then checks complete per-file business groups in SQL. Legacy duplicates
 are removed only within their original file, including for status row counts.
 Validation additionally checks observation uniqueness and business-group counts
-across files. Batch-local ambiguity annotations are never accepted as complete
-group evidence. There is no fixed partition row-count cutoff or source rewrite.
+across files. SQL groups are processed in buckets derived from the announcement
+month in the row, not the physical path: cross-file duplicates and business
+variants still meet in the same bucket. Batch-local ambiguity annotations are
+never accepted as complete group evidence. There is no fixed partition row-count
+cutoff or source rewrite. Incremental `share_float` updates compute their starting
+watermark from announcement-date metadata or projected batches. This shortcut
+does not run the observation audit and does not replace post-download validation.
 
 Temporary databases and spill files are removed on success or failure. They use
 Python's temporary-directory selection (`TMPDIR` where configured); operators

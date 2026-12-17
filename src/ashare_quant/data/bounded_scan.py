@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -102,6 +103,27 @@ class ParquetScan:
         return sample
 
     def summary(self) -> tuple[int, str | None, str | None]:
+        """Return the logical row count and date range."""
+
+        if self.spec.name != "share_float":
+            return self.date_summary()
+        rows = 0
+        low: str | None = None
+        high: str | None = None
+        with validation_database() as connection:
+            for _ in observation_buckets(connection, self):
+                row = connection.execute(
+                    "SELECT count(*), min(ann_date), max(ann_date) FROM observations"
+                ).fetchone()
+                assert row is not None
+                count, first, last = row
+                if count:
+                    rows += count
+                    low = first if low is None else min(low, first)
+                    high = last if high is None else max(high, last)
+        return rows, low, high
+
+    def date_summary(self) -> tuple[int, str | None, str | None]:
         """Use exact string statistics, otherwise scan only the date projection."""
 
         rows = 0
@@ -117,15 +139,6 @@ class ParquetScan:
                 first, last = str(dates.min()), str(dates.max())
                 low = first if low is None else min(low, first)
                 high = last if high is None else max(high, last)
-
-        if self.spec.name == "share_float":
-            with validation_database() as connection:
-                stage_observations(connection, self)
-                row = connection.execute(
-                    "SELECT count(*), min(ann_date), max(ann_date) FROM observations"
-                ).fetchone()
-                assert row is not None
-                return int(row[0]), row[1], row[2]
 
         date = self.spec.date_column
         metadata_bounds: list[tuple[str, str]] = []
@@ -209,17 +222,12 @@ def file_prototype(parquet: pq.ParquetFile, columns: Sequence[str] | None = None
     return prototype
 
 
-def stage_observations(
+def observation_buckets(
     connection: duckdb.DuckDBPyConnection, scan: ParquetScan, *, validate_combined: bool = False
-) -> None:
-    """Validate rows in batches, then file-complete groups in SQL before canonicalization."""
+) -> Iterator[None]:
+    """Stage bounded buckets that keep each business key and observation hash together."""
 
-    connection.execute(
-        "CREATE TABLE observation_input (file_id INTEGER, legacy BOOLEAN, "
-        "ts_code VARCHAR, ann_date VARCHAR, float_date VARCHAR, holder_name VARCHAR, "
-        "share_type VARCHAR, observation_hash VARCHAR, identity_status VARCHAR, "
-        "identity_variant_count BIGINT, legacy_provenance BOOLEAN)"
-    )
+    names: set[int] = set()
     for file_id, (path, prototype) in enumerate(zip(scan.files, scan.file_prototypes, strict=True)):
         with pq.ParquetFile(path) as parquet:  # type: ignore[no-untyped-call]
             legacy = not set(parquet.schema_arrow.names).intersection(METADATA)
@@ -256,7 +264,24 @@ def stage_observations(
                 ].copy()
                 projected.insert(0, "legacy", legacy)
                 projected.insert(0, "file_id", file_id)
-                append_frame(connection, "observation_input", projected, create=False)
+                # Use the intrinsic announcement date, never the physical partition.
+                # The validated observation hash also binds this date.
+                days = projected["ann_date"].str.slice(0, 6)
+                mapping = {day: hashlib.sha256(day.encode()).digest()[0] for day in days.unique()}
+                for bucket, subset in projected.groupby(days.map(mapping), sort=False):
+                    number = int(bucket)
+                    append_frame(
+                        connection, f"share_bucket_{number}", subset, create=number not in names
+                    )
+                    names.add(number)
+    for number in sorted(names):
+        connection.execute(f"ALTER TABLE share_bucket_{number} RENAME TO observation_input")
+        _normalize_observation_bucket(connection)
+        yield
+        connection.execute("DROP TABLE observations")
+
+
+def _normalize_observation_bucket(connection: duckdb.DuckDBPyConnection) -> None:
     duplicate = connection.execute(
         "SELECT 1 FROM observation_input WHERE NOT legacy "
         "GROUP BY file_id, observation_hash HAVING count(*) > 1 LIMIT 1"

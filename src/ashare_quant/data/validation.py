@@ -15,8 +15,8 @@ import pandas as pd
 from ashare_quant.data.bounded_scan import (
     ParquetScan,
     append_frame,
+    observation_buckets,
     primary_keys,
-    stage_observations,
     validation_database,
 )
 from ashare_quant.data.datasets import DATASET_SPECS, DatasetSpec, get_dataset_spec
@@ -212,19 +212,42 @@ class DataValidator:
     def _share_float(
         spec: DatasetSpec, scan: ParquetScan, connection: duckdb.DuckDBPyConnection
     ) -> ValidationResult:
-        stage_observations(connection, scan, validate_combined=True)
-        if not _count(connection, "SELECT count(*) FROM observations"):
+        rows = duplicates = groups = ambiguous = 0
+        mismatch = legacy = False
+        for _ in observation_buckets(connection, scan, validate_combined=True):
+            rows += _count(connection, "SELECT count(*) FROM observations")
+            duplicates += _count(
+                connection,
+                "SELECT coalesce(sum(n-1), 0) FROM "
+                "(SELECT count(*) n FROM observations GROUP BY observation_hash)",
+            )
+            mismatch = (
+                mismatch
+                or connection.execute(
+                    "SELECT 1 FROM observations JOIN (SELECT ts_code, ann_date, float_date, "
+                    "holder_name, share_type, count(DISTINCT observation_hash) n FROM observations "
+                    "GROUP BY ts_code, ann_date, float_date, holder_name, share_type) "
+                    "USING (ts_code, ann_date, float_date, holder_name, share_type) "
+                    "WHERE variants != n LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            groups += _count(
+                connection,
+                "SELECT count(*) FROM (SELECT DISTINCT ts_code, ann_date, float_date, "
+                "holder_name, share_type FROM observations WHERE variants > 1)",
+            )
+            ambiguous += _count(connection, "SELECT count(*) FROM observations WHERE variants > 1")
+            legacy = legacy or bool(
+                _count(connection, "SELECT count(*) FROM observations WHERE legacy_provenance")
+            )
+        if not rows:
             return DataValidator._absent(spec, empty=True)
         errors: list[str] = []
         warnings: list[str] = []
         missing = [c for c in spec.required_columns if c not in scan.columns]
         if missing:
             errors.append(f"missing required columns: {missing}")
-        duplicates = _count(
-            connection,
-            "SELECT coalesce(sum(n-1), 0) FROM "
-            "(SELECT count(*) n FROM observations GROUP BY observation_hash)",
-        )
         if duplicates:
             errors.extend(
                 [
@@ -232,30 +255,17 @@ class DataValidator:
                     "share_float duplicate observation hash",
                 ]
             )
-        else:
-            mismatch = connection.execute(
-                "SELECT 1 FROM observations JOIN (SELECT ts_code, ann_date, float_date, "
-                "holder_name, share_type, count(DISTINCT observation_hash) n FROM observations "
-                "GROUP BY ts_code, ann_date, float_date, holder_name, share_type) "
-                "USING (ts_code, ann_date, float_date, holder_name, share_type) "
-                "WHERE variants != n LIMIT 1"
-            ).fetchone()
-            if mismatch:
-                errors.append("share_float identity ambiguity annotation mismatch")
+        elif mismatch:
+            errors.append("share_float identity ambiguity annotation mismatch")
         if not errors:
-            groups = _count(
-                connection,
-                "SELECT count(*) FROM (SELECT DISTINCT ts_code, ann_date, float_date, "
-                "holder_name, share_type FROM observations WHERE variants > 1)",
-            )
             if groups:
-                count = _count(connection, "SELECT count(*) FROM observations WHERE variants > 1")
                 warnings.append(
-                    f"share_float AMBIGUOUS business identities={groups}; observations={count}; "
+                    f"share_float AMBIGUOUS business identities={groups}; "
+                    f"observations={ambiguous}; "
                     "all variants retained, not resolved economic events; "
                     "do not sum or select a winner"
                 )
-            if _count(connection, "SELECT count(*) FROM observations WHERE legacy_provenance"):
+            if legacy:
                 warnings.append("share_float includes legacy observations with unknown requests")
         return ValidationResult(
             spec.name, not errors, "invalid" if errors else "valid", tuple(errors), tuple(warnings)

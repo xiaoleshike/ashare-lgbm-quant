@@ -169,6 +169,21 @@ class ParquetDataStore:
     def max_date(self, spec: DatasetSpec) -> str | None:
         """Return the maximum stored date for an incremental dataset."""
 
+        if spec.name == "share_float":
+            files = self._dataset_files_for_range(spec, None, None)
+            rows, _, latest = ParquetScan(files, spec, ["ann_date"]).date_summary()
+            if rows:
+                try:
+                    if (
+                        latest is None
+                        or datetime.strptime(latest, "%Y%m%d").strftime("%Y%m%d") != latest
+                    ):
+                        raise ValueError(latest)
+                except ValueError as error:
+                    raise DataValidationError(
+                        "share_float has an invalid announcement watermark"
+                    ) from error
+            return latest
         return self.status(spec).max_date
 
     def mark_empty_result(

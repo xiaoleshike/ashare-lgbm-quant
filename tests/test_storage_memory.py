@@ -150,6 +150,18 @@ def _observations():
 
 
 @pytest.mark.parametrize("legacy", [True, False])
+def test_share_float_incremental_watermark_does_not_run_observation_audit(
+    tmp_path, monkeypatch, legacy
+):
+    store = ParquetDataStore(tmp_path)
+    spec = get_dataset_spec("share_float")
+    raw = _observations()
+    _write(store, spec, raw if legacy else capture_observations(raw), 99, statistics=False)
+    monkeypatch.setattr(bounded_scan, "observation_buckets", _forbid)
+    assert store.max_date(spec) == "20240102"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
 def test_share_float_complete_groups_span_batches(tmp_path, monkeypatch, legacy):
     store = ParquetDataStore(tmp_path)
     spec = get_dataset_spec("share_float")
@@ -187,6 +199,18 @@ def test_share_float_cross_file_identity_checks(tmp_path, monkeypatch, duplicate
         if duplicate
         else "share_float identity ambiguity annotation mismatch"
     )
+
+
+def test_share_float_audit_combines_month_buckets_without_losing_counts(tmp_path):
+    store = ParquetDataStore(tmp_path)
+    spec = get_dataset_spec("share_float")
+    raw = _observations()
+    _write(store, spec, pd.concat([raw, raw.assign(ann_date="20240202")]), 99)
+    status = store.status(spec)
+    assert (status.rows, status.min_date, status.max_date) == (4, "20240102", "20240202")
+    result = DataValidator(store).validate_dataset(spec)
+    assert result.ok
+    assert "business identities=2; observations=4" in result.warnings[0]
 
 
 def test_share_float_more_than_250000_rows_is_not_rejected(tmp_path, monkeypatch):
