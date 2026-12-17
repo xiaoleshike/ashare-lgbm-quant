@@ -26,6 +26,7 @@ _FILES = {
     "reviews.json",
     "top5.json",
     "top5.md",
+    "top5.html",
     "manifest.json",
     "round_1_request.json",
     "round_1_response.json",
@@ -49,7 +50,7 @@ def _destination(root: Path, options: ScreeningSettings, batch: Evidence, identi
 def _bundle(
     options: ScreeningSettings, batch: Evidence, receipts: list[Receipt], completed: datetime
 ) -> tuple[Documents, Payload]:
-    from .render import markdown
+    from .render import card_page, markdown
 
     published = datetime.fromisoformat(batch.published_at)
     expiry = datetime.fromisoformat(batch.expires_at)
@@ -111,10 +112,12 @@ def _bundle(
     files["reviews.json"] = {"reviews": reviews}
     files["top5.json"] = report
     files["top5.md"] = markdown(report)
+    if batch.local_review is not None:
+        files["top5.html"] = card_page(report)
     manifest = {
         **header,
         "artifact_name": "daily_ai_screening",
-        "schema_version": 1,
+        "schema_version": 2 if batch.local_review is not None else 1,
         "as_of": batch.as_of,
         "production_run_id": batch.run_id,
         "source_hashes": batch.source_hashes,

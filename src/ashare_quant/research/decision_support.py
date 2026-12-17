@@ -47,12 +47,14 @@ class InvestmentDecisionSupport:
         reports_root: Path,
         settings: DecisionSupportSettings,
         freeze_screening: bool = False,
+        local_cards: bool = False,
     ) -> None:
         self.raw_root = raw_root
         self.processed_root = processed_root
         self.reports_root = reports_root
         self.settings = settings
         self.freeze_screening = freeze_screening
+        self.local_cards = local_cards
 
     def generate(self, as_of: str) -> DecisionSupportResult:
         """Generate deterministic JSON and Markdown from existing research artifacts."""
@@ -113,6 +115,14 @@ class InvestmentDecisionSupport:
                 payload["screening_projection_sha256"] = canonical_payload_hash(extra)
             except Exception:
                 logging.getLogger(__name__).warning("SCREENING_PROJECTION_UNAVAILABLE")
+            if self.local_cards:
+                try:
+                    from ashare_quant.research.screening.local_review import freeze_review
+
+                    review = freeze_review(self.raw_root, self.reports_root, as_of, codes)
+                    payload["screening_local_review"] = review.model_dump(mode="json")
+                except Exception:
+                    logging.getLogger(__name__).warning("SCREENING_LOCAL_REVIEW_UNAVAILABLE")
         json_path = report_dir / "decision.json"
         markdown_path = report_dir / "decision_report.md"
         _publish(json_path, markdown_path, payload, _render_markdown(payload))

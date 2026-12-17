@@ -5,14 +5,15 @@ import sys
 from datetime import timedelta
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import pytest
 import yaml
 from scripts.reports import render_daily_research_report as daily
-from tests.screening_fixture import make_sources
+from tests.screening_fixture import make_sources, seal_sources
 from tests.screening_replies import fake_first, fake_second
 from tests.test_screening_api import NOW, fake_reply
+from tests.test_screening_enrichment import _write_day
 from tests.test_screening_service import SOURCE, scenario
 
 from ashare_quant import cli
@@ -26,8 +27,8 @@ from ashare_quant.research.screening.records import read_day
 from ashare_quant.research.screening.transport import ScreenError
 
 
-@pytest.mark.parametrize("recover", [False, True])
-def test_scheduled_screen_through_daily_report(tmp_path, monkeypatch, capsys, recover):
+@pytest.mark.parametrize(("recover", "local"), [(False, False), (True, False), (False, True)])
+def test_scheduled_screen_through_daily_report(tmp_path, monkeypatch, capsys, recover, local):
     settings, pilot, fake, _ = scenario(tmp_path)
     settings.research.screening = ScreeningSettings(mode="manual", prompt_version="screen-v2")
     pilot_client = Client(settings, tmp_path, sender=fake.sender, now=lambda: NOW)
@@ -35,6 +36,7 @@ def test_scheduled_screen_through_daily_report(tmp_path, monkeypatch, capsys, re
     prior = service.execute(settings, *SOURCE, client=pilot_client)
     options = ScreeningSettings(
         mode="automatic",
+        local_cards=local,
         prompt_version="screen-v2",
         pilot=ScreeningPilot(as_of=pilot.as_of, run_id=pilot.run_id, screen_id=prior["screen_id"]),
     )
@@ -55,10 +57,35 @@ def test_scheduled_screen_through_daily_report(tmp_path, monkeypatch, capsys, re
     lock = configured_production_lock_path(paths.runs)
     sent = []
 
-    def publish(as_of, **kwargs):
+    def publish(production, as_of, **kwargs):
         assert as_of == day and not kwargs["dry_run"]
         with production_lock(lock):
             make_sources(tmp_path, 50, day, run)
+            if local:
+                keys = [dict(ts_code=f"{i:06d}.SZ", trade_date=day) for i in range(1, 51)]
+                _write_day(
+                    paths.processed_data,
+                    "features_daily",
+                    [
+                        dict(
+                            **key,
+                            gap_mean_1d=0.01,
+                            ma_ratio_20d=-0.01 if i == 1 else 0.02,
+                            amount_ratio_20d=1.6 if i == 37 else 1.2,
+                            amihud_20d=1e-6,
+                            ret_5d=0.02,
+                            realized_vol_20d=0.03,
+                        )
+                        for i, key in enumerate(keys, 1)
+                    ],
+                )
+                _write_day(
+                    paths.parquet_store,
+                    "daily_basic",
+                    [dict(**key, turnover_rate=2.5, total_mv=200000.0) for key in keys],
+                )
+                production.decision_support.generate(day)
+                seal_sources(tmp_path, day, run)
         ref = SimpleNamespace(run_id=run, manifest_path=manifest)
         return ProductionPipelineResult(ref, "success", 0, day)
 
@@ -78,7 +105,7 @@ def test_scheduled_screen_through_daily_report(tmp_path, monkeypatch, capsys, re
         except ScreenError as exc:
             return exc.code
 
-    pipeline = Mock(side_effect=publish)
+    pipeline = create_autospec(cli.ProductionPipeline.run, side_effect=publish)
     launcher = Mock(side_effect=launch)
     monkeypatch.setattr(cli.ProductionPipeline, "run", pipeline)
     monkeypatch.setattr(
@@ -147,6 +174,10 @@ def test_scheduled_screen_through_daily_report(tmp_path, monkeypatch, capsys, re
     assert daily.main() == 0
     html = page.read_text()
     assert html.count("<article>") == 5 and "展示失败" not in html
+    if local:
+        assert html.count("公告覆盖未知") == html.count("财报核对") == 5
+        assert "重回均线" in html and "不低于 MA20" in html
+        assert (paths.reports / "ai_screening" / day / sid / "top5.html").is_file()
     for rank, code in enumerate(row["selected"], 1):
         assert f"第 {rank} 名 · {code}" in html
     assert sent == ["pool_review", "select_five"] + (["select_five"] if recover else [])

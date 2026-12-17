@@ -338,6 +338,7 @@ def _check_content(raw: dict[str, bytes], run: Record, summary: Record, day: Pat
         cutoff=cutoff.isoformat(),
         published_at=published_at.isoformat(),
         supplement_digest=decision.get("screening_projection_sha256"),
+        local_review=decision.get("screening_local_review"),
         stocks=stocks,
         risk_flags=flags,
     )

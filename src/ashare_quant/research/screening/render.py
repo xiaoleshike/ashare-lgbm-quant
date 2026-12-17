@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from ashare_quant.data.exceptions import DataValidationError
 
+from .conditions import local_conditions
 from .contract import LABELS, validate_first, validate_second
 from .evidence import Evidence
 
@@ -141,7 +142,13 @@ def _card(
     ]
     if comparison:
         details.append(("对照证据", "、".join(comparison)))
-    if active:
+    if batch.local_review is not None:
+        code = batch.codes[cid]
+        if active:
+            details.extend(local_conditions(batch, pick))
+        details.append(("财报核对", batch.local_review.financial[code]))
+        details.append(("公告核对", batch.local_review.announcements[code]))
+    elif active:
         for label, rule in (
             ("次日观察", "watch"),
             ("放弃条件", "cancel"),
@@ -156,6 +163,8 @@ def _card(
 
 def _view(report: dict[str, Any]) -> _View:
     batch = Evidence.model_validate(report["batch"])
+    if batch.local_review is not None:
+        batch.local_review.verify(batch.as_of, tuple(batch.codes.values()))
     status, picks, reviews = report["status"], report["picks"], report["reviews"]
     first = {"reviews": reviews}
     if picks:
@@ -226,10 +235,14 @@ def _view(report: dict[str, Any]) -> _View:
                 if count:
                     changes.append(f"{LABELS[reason]} {count} 只。")
     cards = [_card(batch, p, reviewed[p["candidate_id"]], status == "READY") for p in picks]
+    limits = "公告风险待核实，财报与行业信息未核验。"
+    if batch.local_review is not None:
+        limits = (
+            "操作条件按本股信号日证据细化。财报和公告仅供本地核对，未参与模型排名。行业信息未核验。"
+        )
     return _View(
         "GPT 精选五只",
-        f"{_STATUS[status]} · {status}。公告风险待核实，财报与行业信息未核验。"
-        "仅供研究，须人工复核，不自动下单。",
+        f"{_STATUS[status]} · {status}。{limits}仅供研究，须人工复核，不自动下单。",
         meta,
         rows,
         changes,
@@ -278,3 +291,28 @@ def html_section(report: dict[str, Any]) -> str:
             parts.append(f"<p><strong>{label}</strong>　{escape(text)}</p>")
         parts.append("</article>")
     return "\n".join([*parts, "</section>"])
+
+
+def card_page(report: dict[str, Any]) -> str:
+    """Self-contained publication snapshot. Live status is resolved by the daily reader."""
+    return (
+        """<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>GPT 精选五只 · 人工复核</title>
+<style>
+body{font:16px/1.7 system-ui,sans-serif;color:#183249;background:#f3f6f8;
+max-width:960px;margin:auto;padding:1.2rem;overflow-wrap:anywhere}
+article,.table-wrap{background:white;border:1px solid #dae3e9;padding:1rem;
+border-radius:.6rem;margin:1rem 0;overflow:auto;break-inside:avoid}
+h2,h3,strong{color:#075958} h3{margin:0} strong{margin-right:.6rem}
+table{width:100%;border-collapse:collapse;white-space:nowrap}
+th,td{border-bottom:1px solid #dae3e9;text-align:left;padding:.4rem}
+.muted{font-size:.9em;color:#475e72}.notice{background:#fff4d9;padding:.75rem}
+</style>
+<body><p class="notice">静态存档显示生成时状态。超过下方有效时间后仅供复盘。</p>
+"""
+        + html_section(report)
+        + "\n</body></html>\n"
+    )

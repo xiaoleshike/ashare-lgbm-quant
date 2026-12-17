@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, SerializerFunctionWrapHandler, model_serializer
 
 from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.exceptions import DataValidationError
@@ -21,6 +21,7 @@ from ashare_quant.orchestration.lock import (
 )
 
 from .enrichment import enrich, resolve_sessions
+from .local_review import LocalReview
 from .sources import load_sources
 
 type Facts = dict[str, str | float | int]
@@ -103,13 +104,22 @@ class Evidence(BaseModel):
     missing: dict[str, dict[str, str]]
     units: dict[str, str]
     origins: dict[str, str]
+    local_review: LocalReview | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Old pilots must replay byte-for-byte, including the absence of this field.
+        result: dict[str, Any] = handler(self)
+        if self.local_review is None:
+            result.pop("local_review", None)
+        return result
 
     @property
     def digest(self) -> str:
         # A manifest can contain absolute paths and operational timestamps. Keep
         # its exact bytes bound on read-back without deriving paid IDs from them.
         return canonical_payload_hash(
-            self.model_dump(mode="json", exclude={"source_hashes", "published_at"})
+            self.model_dump(mode="json", exclude={"source_hashes", "published_at", "local_review"})
         )
 
     @property
@@ -215,6 +225,13 @@ def capture(settings: AppSettings, as_of: str, run_id: str) -> Evidence:
     expiry = datetime.strptime(entry, "%Y%m%d").replace(hour=9, minute=30, tzinfo=zone)
     stocks = {stock["ts_code"]: stock for stock in src["stocks"]}
     ordered = sorted(stocks, key=lambda code: canonical_payload_hash([as_of, code]))
+    local = None
+    if src["local_review"] is not None:
+        try:
+            local = LocalReview.model_validate(src["local_review"])
+        except ValueError:
+            raise DataValidationError("invalid screening local review") from None
+        local.verify(as_of, tuple(ordered))
     codes = {f"c{i:02}": code for i, code in enumerate(ordered, 1)}
     # A trade_date alone cannot establish that the release saw this revision.
     # Old releases without a sealed projection cannot consume today's raw values.
@@ -250,6 +267,7 @@ def capture(settings: AppSettings, as_of: str, run_id: str) -> Evidence:
         monitor_status=src["monitor_status"],
         source_hashes=src["source_hashes"],
         codes=codes,
+        local_review=local,
         facts=facts,
         missing=missing,
         units=UNITS,

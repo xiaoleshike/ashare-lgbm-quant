@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import stat
 from datetime import datetime, time
 from pathlib import Path
 from typing import Any, Literal
@@ -1098,6 +1100,7 @@ class ScreeningSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     mode: Literal["disabled", "manual", "automatic"] = "disabled"
+    local_cards: bool = False
     pilot: ScreeningPilot | None = None
     model: Literal["gpt-6.3-astra"] = "gpt-6.3-astra"
     prompt_version: Literal["screen-v1", "screen-v2"] = "screen-v1"
@@ -1215,6 +1218,35 @@ def load_yaml_config(path: Path) -> dict[str, Any]:
     return loaded
 
 
+_DEFAULT_FILE = Path(__file__).resolve().parents[3] / "config" / "default.yaml"
+
+
+def _local_screening(path: Path) -> ScreeningSettings | None:
+    """Allow this checkout's scheduler and isolated worker to share one private opt-in."""
+    if path.absolute() != _DEFAULT_FILE or Path.cwd() != _DEFAULT_FILE.parent.parent:
+        return None
+    local = path.with_name("screening.local.yaml")
+    try:
+        info = local.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+            or info.st_size > 4096
+        ):
+            raise ValueError("invalid local screening file")
+        options = ScreeningSettings.model_validate(load_yaml_config(local), strict=True)
+        if options.mode == "automatic" and options.pilot is None:
+            raise ValueError("automatic screening requires a pilot")
+        return options
+    except FileNotFoundError:
+        return None
+    except (ValueError, OSError, yaml.YAMLError, RecursionError):
+        # A bad opt-in must neither submit a paid request nor block ordinary production.
+        logging.getLogger(__name__).warning("SCREENING_LOCAL_CONFIG_INVALID")
+        return None
+
+
 def load_settings(config_path: str | Path | None = None) -> AppSettings:
     """Load validated settings from YAML plus environment-only secrets."""
 
@@ -1223,4 +1255,9 @@ def load_settings(config_path: str | Path | None = None) -> AppSettings:
     token = os.environ.get("TUSHARE_TOKEN")
     if token:
         values["tushare_token"] = token
-    return AppSettings.model_validate(values)
+    settings = AppSettings.model_validate(values)
+    if "screening" not in settings.research.model_fields_set:
+        local = _local_screening(path)
+        if local is not None:
+            settings.research.screening = local
+    return settings

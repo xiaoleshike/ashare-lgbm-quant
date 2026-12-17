@@ -3365,6 +3365,7 @@ def run_pipeline_command(args: argparse.Namespace) -> int:
                 settings=settings.research.decision_support,
                 freeze_screening=settings.research.screening.mode != "disabled"
                 and not args.dry_run,
+                local_cards=settings.research.screening.local_cards,
             ),
             observation=ProductionObservationRecorder(reports_root),
             paper_trading=PaperTradingService(
