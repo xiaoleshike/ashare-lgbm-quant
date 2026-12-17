@@ -56,6 +56,7 @@ class MonitoringService:
         self.reports_root = reports_root or settings.paths.reports
         self.paper_root = paper_root or settings.paths.paper_trading
         self.performance_service = performance_service or PerformanceMonitoringService(
+            settings=settings,
             reports_root=self.reports_root,
             runs_root=production_runs_root(settings.paths.paper_trading),
             config_path=config_path,

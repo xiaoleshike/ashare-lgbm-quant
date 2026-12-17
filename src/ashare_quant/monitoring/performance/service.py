@@ -11,6 +11,7 @@ from typing import Any
 
 import pandas as pd
 
+from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.shadow.storage import canonical_payload_hash, file_sha256
 from ashare_quant.monitoring.performance.aggregation import aggregate_performance
@@ -38,7 +39,9 @@ class PerformanceMonitoringService:
         reports_root: Path,
         config_path: Path,
         runs_root: Path | None = None,
+        settings: AppSettings | None = None,
     ) -> None:
+        self.settings = settings
         self.reports_root = reports_root
         self.config_path = config_path
         self.runs_root = runs_root
@@ -47,7 +50,9 @@ class PerformanceMonitoringService:
         """Validate and aggregate in memory for standalone or core integration."""
 
         _validate_date(as_of)
-        sources = load_observation_sources(self.reports_root, as_of, runs_root=self.runs_root)
+        sources = load_observation_sources(
+            self.reports_root, as_of, runs_root=self.runs_root, settings=self.settings
+        )
         eligible = sources.prospective
         metrics, details, warnings = aggregate_performance(
             eligible,

@@ -16,6 +16,7 @@ from ashare_quant.models.shadow.storage import (
     canonical_payload_hash,
     file_sha256,
 )
+from ashare_quant.monitoring.performance_observation.admission import Reviews, verify_bindings
 from ashare_quant.monitoring.performance_observation.label_inputs import (
     UNIVERSE_EVIDENCE_COLUMNS,
     _join_labels,
@@ -59,6 +60,12 @@ def observation_source_identity(manifest: dict[str, Any]) -> str:
     if "shadow_timing" in manifest:
         base = canonical_payload_hash(
             [base, manifest["shadow_timing"], manifest["metrics_summary"]]
+        )
+    if "shadow_selection" in manifest:
+        base = canonical_payload_hash([base, manifest["shadow_selection"]])
+    if "shadow_qualifications" in manifest:
+        base = canonical_payload_hash(
+            [base, "shadow_admission_v1", manifest["shadow_qualifications"]]
         )
     if "lineage_contract" not in manifest:
         return base
@@ -192,6 +199,7 @@ def read_observation_artifact(
     *,
     lineage: Lineage | None = None,
     history_hashes: dict[str, str] | None = None,
+    reviews: Reviews | None = None,
 ) -> tuple[DataFrame, dict[str, Any]] | None:
     """Read and verify one complete observation artifact."""
 
@@ -299,6 +307,7 @@ def read_observation_artifact(
             raise DataValidationError("observation history hash bindings differ")
     if lineage is not None or "lineage_contract" in manifest:
         merge_model_lineage(lineage if lineage is not None else {}, manifest, frame)
+    verify_bindings(output_dir.parent.parent, frame, manifest, reviews)
     return frame, manifest
 
 
@@ -309,6 +318,7 @@ def load_observation_history(
     exclude_date: str | None = None,
     lineage: Lineage | None = None,
     timing: TimingLedger | None = None,
+    reviews: Reviews | None = None,
 ) -> tuple[DataFrame, dict[str, str]]:
     """Load prior immutable batches and reject duplicate append-only identities."""
 
@@ -319,7 +329,9 @@ def load_observation_history(
     for directory in sorted(path for path in root.iterdir() if path.is_dir()):
         if directory.name > before_or_on or directory.name == exclude_date:
             continue
-        artifact = read_observation_artifact(directory, lineage=lineage, history_hashes=hashes)
+        artifact = read_observation_artifact(
+            directory, lineage=lineage, history_hashes=hashes, reviews=reviews
+        )
         if artifact is None:
             raise DataValidationError(f"incomplete performance observation artifact: {directory}")
         frame, manifest = artifact
@@ -344,6 +356,7 @@ def publish_observation_artifact(
     metrics: dict[str, Any],
     manifest: dict[str, Any],
     source_frames: dict[str, DataFrame] | None = None,
+    reviews: Reviews | None = None,
 ) -> dict[str, Any]:
     """Atomically publish Parquet and metrics, writing manifest last in staging."""
 
@@ -393,7 +406,7 @@ def publish_observation_artifact(
         if source_frames is not None:
             completed_manifest["source_file_hashes"] = source_hashes
         atomic_write_json(staging / "manifest.json", completed_manifest)
-        if read_observation_artifact(staging) is None:
+        if read_observation_artifact(staging, reviews=reviews) is None:
             raise DataValidationError("staged observation incomplete")
         if output_dir.exists():
             raise DataValidationError(

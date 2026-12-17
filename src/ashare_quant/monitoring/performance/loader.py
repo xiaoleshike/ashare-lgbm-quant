@@ -8,12 +8,19 @@ from typing import Any
 
 import pandas as pd
 
+from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.shadow.storage import canonical_payload_hash, file_sha256
 from ashare_quant.monitoring.performance.schemas import ObservationSources
 from ashare_quant.monitoring.performance.validation import (
     validate_observation_frame,
     validate_source_manifest,
+)
+from ashare_quant.monitoring.performance_observation.admission import (
+    Reviews,
+    monitor_reviews,
+    monitoring_snapshot,
+    require_roots,
 )
 from ashare_quant.monitoring.performance_observation.storage import (
     normalize_observation_lineage,
@@ -23,13 +30,28 @@ from ashare_quant.monitoring.performance_observation.timing import TimingLedger
 
 
 def load_observation_sources(
-    reports_root: Path, as_of: str, *, runs_root: Path | None = None
+    reports_root: Path,
+    as_of: str,
+    *,
+    runs_root: Path | None = None,
+    settings: AppSettings | None = None,
 ) -> ObservationSources:
     """Load complete observation batches through as-of and validate all lineage."""
 
     root = reports_root / "performance_observation"
     if not root.is_dir():
         raise DataValidationError(f"performance observation root is missing: {root}")
+    if settings is not None and (reports_root / "shadow_publication_qualifications").exists():
+        require_roots(settings, reports_root, runs_root)
+        with monitoring_snapshot(settings, as_of):
+            return _load(reports_root, as_of, runs_root, monitor_reviews(settings, root, as_of))
+    return _load(reports_root, as_of, runs_root, None)
+
+
+def _load(
+    reports_root: Path, as_of: str, runs_root: Path | None, reviews: Reviews | None
+) -> ObservationSources:
+    root = reports_root / "performance_observation"
     frames: list[pd.DataFrame] = []
     manifests: list[dict[str, Any]] = []
     source_hashes: dict[str, str] = {}
@@ -41,7 +63,7 @@ def load_observation_sources(
         raise DataValidationError(f"no performance observations exist through {as_of}")
     for directory in directories:
         artifact = read_observation_artifact(
-            directory, lineage=model_lineage, history_hashes=history_hashes
+            directory, lineage=model_lineage, history_hashes=history_hashes, reviews=reviews
         )
         if artifact is None:
             raise DataValidationError(f"incomplete performance observation artifact: {directory}")

@@ -94,7 +94,7 @@ def build_mature_labels(
             query = (
                 f"SELECT * FROM read_parquet(?, hive_partitioning=false, union_by_name=true) "  # noqa: S608
                 f"WHERE CAST({column} AS VARCHAR) BETWEEN ? AND ?{restriction} "
-                f"ORDER BY {column}"
+                f"ORDER BY {column}, {'exchange' if name == 'trade_cal' else 'ts_code'}"
             )  # noqa: S608 -- fixed internal identifiers, all external values parameterized
             inputs[name] = connection.execute(query, params).fetch_df()
     inputs = canonicalize_security_datasets(inputs, resolver)

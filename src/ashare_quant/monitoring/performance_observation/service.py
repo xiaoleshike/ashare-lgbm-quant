@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,14 @@ from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.storage import ParquetDataStore
 from ashare_quant.labels.storage import LabelStore
 from ashare_quant.models.shadow.storage import canonical_payload_hash
+from ashare_quant.monitoring.performance_observation.admission import (
+    Reviews,
+    bindings,
+    input_generation,
+    rebuild,
+    require_roots,
+    verify_bindings,
+)
 from ashare_quant.monitoring.performance_observation.label_inputs import (
     _join_labels as _join_labels,
 )
@@ -44,6 +53,7 @@ from ashare_quant.monitoring.performance_observation.schemas import (
     PerformanceObservationResult,
 )
 from ashare_quant.monitoring.performance_observation.storage import (
+    _verify_frozen_batch,
     load_observation_history,
     logical_observation_hash,
     observation_content_hash,
@@ -54,12 +64,26 @@ from ashare_quant.monitoring.performance_observation.storage import (
 )
 from ashare_quant.monitoring.performance_observation.timing import TimingLedger
 from ashare_quant.monitoring.performance_observation.validation import (
+    _shadow_days,
     load_shadow_sources,
     normalize_shadow_lineage,
 )
+from ashare_quant.orchestration.lock import (
+    configured_production_lock_path,
+    production_lock,
+    production_snapshot,
+)
+from ashare_quant.orchestration.publication_access import _check_stage, _owner
 from ashare_quant.utils.manifest import config_hash, current_git_info, read_manifest
 
 type DataFrame = pd.DataFrame
+
+
+@dataclass
+class _Recovery:
+    apply_sha256: str | None
+    generation: str = ""
+    report: dict[str, Any] = field(default_factory=dict)
 
 
 class PerformanceObservationService:
@@ -90,11 +114,67 @@ class PerformanceObservationService:
     def run(self, observation_as_of: str) -> PerformanceObservationResult:
         """Publish only observations that mature for the first time by this cutoff."""
 
+        s = self.label_settings
+        if s is None or not s.production.shadow_observation_qualifications:
+            return self._run(observation_as_of, {})
+        self._require_configured_roots(s)
+        active = _owner(self.reports_root, observation_as_of)
+        if (
+            not active
+            or active.lock.path.absolute()
+            != configured_production_lock_path(s.paths.runs).absolute()
+        ):
+            raise DataValidationError("qualified observation requires production owner")
+        _check_stage(active, "performance_observation")
+        return self._run(
+            observation_as_of,
+            rebuild(s, s.production.shadow_observation_qualifications, observation_as_of),
+        )
+
+    def _require_configured_roots(self, settings: AppSettings) -> None:
+        require_roots(settings, self.reports_root, self.runs_root)
+        if (
+            self.raw_store.root != settings.paths.parquet_store
+            or self.processed_root != settings.paths.processed_data
+        ):
+            raise DataValidationError("qualified observation requires configured label sources")
+
+    def recover(
+        self, as_of: str, pins: tuple[str, ...], apply_sha256: str | None = None
+    ) -> dict[str, Any]:
+        """Preview or compare-and-append one bounded batch. Never replace a cutoff."""
+        s = self.label_settings
+        if s is None or not 1 <= self.batch_signal_dates <= 8:
+            raise DataValidationError("recovery requires bounded frozen-label observations")
+        self._require_configured_roots(s)
+        _validate_date(as_of)
+        root = self.reports_root / "performance_observation"
+        plan = _Recovery(apply_sha256)
+        with (
+            production_snapshot(s.paths.runs)
+            if apply_sha256 is None
+            else production_lock(
+                configured_production_lock_path(s.paths.runs),
+                command="observation recovery " + as_of,
+            )
+        ):
+            if root.exists() and any(
+                p.is_symlink() or (p.is_dir() and (not p.name.isdigit() or p.name >= as_of))
+                for p in root.iterdir()
+            ):
+                raise DataValidationError("observation recovery requires a new, later cutoff")
+            plan.generation = input_generation(s)
+            self._run(as_of, rebuild(s, pins, as_of), plan)
+        return plan.report
+
+    def _run(
+        self, observation_as_of: str, reviews: Reviews, recovery: _Recovery | None = None
+    ) -> PerformanceObservationResult:
         _validate_date(observation_as_of)
         destination = self.reports_root / "performance_observation" / observation_as_of
         timing = TimingLedger(self.reports_root, self.runs_root)
         if self.label_settings is not None:
-            existing = read_observation_artifact(destination)
+            existing = read_observation_artifact(destination, reviews=reviews)
             if existing is not None:
                 rows, manifest = existing
                 if manifest.get("schema_version") != 2:
@@ -114,24 +194,6 @@ class PerformanceObservationService:
         sessions = open_sessions(calendar)
         require_observation_session(sessions, observation_as_of)
         maturity_sessions = tuple(date for date in sessions if date <= observation_as_of)
-        shadow, shadow_manifests, shadow_hashes = load_shadow_sources(
-            reports_root=self.reports_root,
-            runs_root=self.runs_root,
-            observation_as_of=observation_as_of,
-            **(
-                {
-                    "signal_cutoff": maturity_sessions[-7]
-                    if len(maturity_sessions) >= 7
-                    else "00000000"
-                }
-                if self.label_settings is not None
-                else {}
-            ),
-        )
-        shadow = normalize_shadow_lineage(shadow)
-        if shadow.empty:
-            raise DataValidationError("no prospective shadow predictions are available")
-
         output_root = self.reports_root / "performance_observation"
         output_dir = output_root / observation_as_of
         lineage: Lineage = {}
@@ -141,23 +203,63 @@ class PerformanceObservationService:
             timing=timing,
             before_or_on=observation_as_of,
             exclude_date=observation_as_of,
+            reviews=reviews,
         )
+        cutoff = maturity_sessions[-7] if len(maturity_sessions) >= 7 else "00000000"
+        if reviews:
+            assert self.label_settings is not None
+            _check_calendar(
+                self.raw_store, self.label_settings, maturity_sessions, self.reports_root
+            )
+            selection = _select_pending(
+                self.reports_root,
+                self.runs_root,
+                maturity_sessions,
+                cutoff,
+                history,
+                reviews,
+                self.batch_signal_dates,
+            )
+            shadow, shadow_manifests, shadow_hashes = (
+                selection.shadow,
+                selection.manifests,
+                selection.hashes,
+            )
+            candidates = selection.candidates
+            total_mature_rows = selection.total
+            previously_observed_rows = len(history)
+            backlog_rows = total_mature_rows - len(history) - len(candidates)
+            if recovery is not None:
+                recovery.report.update(
+                    qualification_counts=selection.counts,
+                    qualifications=bindings(reviews, set(reviews)),
+                    shadow_inventory_hash=canonical_payload_hash(shadow_hashes),
+                )
+        else:
+            shadow, shadow_manifests, shadow_hashes = load_shadow_sources(
+                reports_root=self.reports_root,
+                runs_root=self.runs_root,
+                observation_as_of=observation_as_of,
+                **({"signal_cutoff": cutoff} if self.label_settings is not None else {}),
+            )
+            shadow = normalize_shadow_lineage(shadow)
+            if shadow.empty:
+                raise DataValidationError("no prospective shadow predictions are available")
+            candidates = _attach_maturity(
+                _expand_horizons(shadow),
+                sessions=maturity_sessions,
+                observation_as_of=observation_as_of,
+            )
+            backlog_rows = 0
+            total_mature_rows = len(candidates)
+            previously_observed_rows = 0
         for model in lineage.values():
             for signal in model["signals"].values():
                 if "source_key" in signal and (
                     shadow_hashes.get(signal["source_key"]) != signal["source_sha256"]
                 ):
                     raise DataValidationError("previously observed shadow source changed")
-        candidates = _expand_horizons(shadow)
-        candidates = _attach_maturity(
-            candidates,
-            sessions=maturity_sessions,
-            observation_as_of=observation_as_of,
-        )
-        backlog_rows = 0
-        total_mature_rows = len(candidates)
-        previously_observed_rows = 0
-        if self.label_settings is not None:
+        if self.label_settings is not None and not reviews:
             if not history.empty:
                 seen = pd.MultiIndex.from_frame(history[list(OBSERVATION_KEY)])
                 candidates = candidates.loc[
@@ -192,7 +294,7 @@ class PerformanceObservationService:
                 settings=self.label_settings,
             )
         built = _join_labels(candidates, labels, observation_as_of)
-        new_rows = _enforce_append_only(built, history)
+        new_rows = built if reviews else _enforce_append_only(built, history)
         new_rows = (
             new_rows.loc[:, list(OBSERVATION_COLUMNS)]
             .sort_values(list(OBSERVATION_KEY), kind="mergesort")
@@ -234,6 +336,25 @@ class PerformanceObservationService:
             manifest["timing_sessions"] = list(maturity_sessions)
         merge_model_lineage(lineage, manifest, new_rows)
         manifest["shadow_timing"] = timing.audit(new_rows, manifest)
+        if recovery is not None:
+            # Planning inputs are not grants for this batch or later scheduled runs.
+            manifest["shadow_selection"] = {
+                "policy": "oldest_pending_signal_first_v1",
+                "batch_signal_dates": self.batch_signal_dates,
+                "shadow_inventory_hash": recovery.report["shadow_inventory_hash"],
+                "screened": {
+                    day: dict(
+                        artifact_id=r["artifact_id"],
+                        manifest_sha256=r["review_manifest_sha256"],
+                        decision_hash=r["decision_hash"],
+                        **recovery.report["qualification_counts"][day],
+                    )
+                    for day, r in reviews.items()
+                },
+            }
+        if selected := bindings(reviews, mature_signal_dates):
+            manifest["shadow_qualifications"] = selected
+            verify_bindings(self.reports_root, new_rows, manifest, reviews)
         metrics = build_performance_metrics(timing.eligible(combined))
         metrics["shadow_timing"] = timing.summary()
         manifest["metrics_summary"] = {
@@ -242,7 +363,46 @@ class PerformanceObservationService:
             "timing_hash": metrics["shadow_timing"]["timing_hash"],
         }
         manifest["source_identity_hash"] = observation_source_identity(manifest)
-        existing = read_observation_artifact(output_dir)
+        if recovery is not None:
+            from ashare_quant.monitoring.performance.aggregation import aggregate_performance
+            from ashare_quant.monitoring.performance.validation import (
+                validate_observation_frame,
+                validate_source_manifest,
+            )
+
+            assert source_frames is not None
+            if new_rows.empty:
+                raise DataValidationError("no unobserved mature keys to recover")
+            _verify_frozen_batch(new_rows, manifest, source_frames)
+            validate_source_manifest(manifest, observation_as_of)
+            validate_observation_frame(combined, observation_as_of)
+            monitor, _, _ = aggregate_performance(timing.eligible(combined), lineage)
+            assert self.label_settings is not None
+            if input_generation(self.label_settings) != recovery.generation:
+                raise DataValidationError("observation input generation changed during recovery")
+            recovery.report.update(
+                as_of=observation_as_of,
+                selected_signal_dates=sorted(mature_signal_dates),
+                coverage=manifest["coverage"],
+                source_identity_hash=manifest["source_identity_hash"],
+                observation_hash=observation_hash,
+                timing_counts=manifest["shadow_timing"]["counts"],
+                cumulative_timing=timing.summary()["counts"],
+                monitor_groups=len(monitor),
+            )
+            digest = canonical_payload_hash(recovery.report)
+            recovery.report.update(preview_sha256=digest, published=False)
+            if recovery.apply_sha256 is None:
+                return PerformanceObservationResult(
+                    observation_as_of,
+                    len(new_rows),
+                    manifest["available_rows"],
+                    output_dir,
+                    output_dir / "manifest.json",
+                )
+            if digest != recovery.apply_sha256:
+                raise DataValidationError("observation recovery preview changed")
+        existing = read_observation_artifact(output_dir, reviews=reviews)
         if existing is not None:
             existing_rows, existing_manifest = existing
             if "shadow_timing" not in existing_manifest:
@@ -273,12 +433,15 @@ class PerformanceObservationService:
                 f"incomplete performance observation output exists: {output_dir}"
             )
         publish_observation_artifact(
+            reviews=reviews,
             output_dir=output_dir,
             observations=new_rows,
             metrics=metrics,
             manifest=manifest,
             source_frames=source_frames,
         )
+        if recovery is not None:
+            recovery.report.update(published=True, output=str(output_dir.absolute()))
         return PerformanceObservationResult(
             observation_as_of,
             len(new_rows),
@@ -396,6 +559,109 @@ class PerformanceObservationService:
         }
 
 
+def _check_calendar(
+    store: ParquetDataStore, settings: AppSettings, sessions: tuple[str, ...], reports: Path
+) -> None:
+    from ashare_quant.orchestration.scheduler import calendar_flags
+
+    start = min(p.name for p in (reports / "shadow_predictions").iterdir() if p.is_dir())
+    flags = calendar_flags(store, settings.data.calendar_exchange, start, sessions[-1])
+    for day in pd.date_range(start, sessions[-1]).strftime("%Y%m%d"):
+        if flags.get(day) != (day in sessions):
+            raise DataValidationError(f"CALENDAR_UNVERIFIED: {day}")
+
+
+@dataclass
+class _Selection:
+    shadow: DataFrame
+    manifests: list[dict[str, Any]]
+    hashes: dict[str, str]
+    candidates: DataFrame
+    total: int
+    counts: dict[str, dict[str, int]]
+
+
+def _select_pending(
+    reports: Path,
+    runs: Path,
+    sessions: tuple[str, ...],
+    cutoff: str,
+    history: DataFrame,
+    reviews: Reviews,
+    limit: int,
+) -> _Selection:
+    """Check every mature key; only keep full source frames for the earliest pending days."""
+    prior = {str(day): group for day, group in history.groupby("signal_date", sort=False)}
+    counts = {day: dict(mature=0, observed=0, selected=0) for day in reviews}
+    shadows = []
+    pending: list[DataFrame] = []
+    manifests = []
+    hashes = {}
+    total = 0
+    for frame, records, pins in _shadow_days(
+        reports_root=reports,
+        runs_root=runs,
+        observation_as_of=sessions[-1],
+        signal_cutoff=cutoff,
+        approved=reviews,
+    ):
+        day = records[0]["source_signal_date"]
+        hashes.update(pins)
+        rows = _attach_maturity(
+            _expand_horizons(frame), sessions=sessions, observation_as_of=sessions[-1]
+        )
+        total += len(rows)
+        old = prior.pop(day, None)
+        if day in counts:
+            counts[day]["mature"] = len(rows)
+        if old is not None:
+            if day in counts:
+                counts[day]["observed"] = len(old)
+            keys = list(OBSERVATION_KEY)
+            original = rows.set_index(keys)
+            previous = old.set_index(keys)
+            columns = [
+                "prediction_score",
+                "rank",
+                "score_percentile",
+                "prediction_hash",
+                "production_run_id",
+                "shadow_run_id",
+                "feature_hash",
+                "universe_hash",
+                "expected_entry_date",
+                "expected_exit_date",
+            ]
+            aligned = original.reindex(previous.index)[columns].rename(
+                columns={"expected_entry_date": "entry_date", "expected_exit_date": "exit_date"}
+            )
+            try:
+                pd.testing.assert_frame_equal(
+                    aligned, previous[aligned.columns], check_dtype=False, check_exact=True
+                )
+            except AssertionError as exc:
+                raise DataValidationError(f"historical Shadow key or value changed: {day}") from exc
+            rows = rows.loc[~original.index.isin(previous.index)]
+        if not rows.empty and len(pending) < limit:
+            shadows.append(frame)
+            pending.append(rows)
+            manifests.extend(records)
+            if day in counts:
+                counts[day]["selected"] = len(rows)
+    if prior or any(day <= cutoff and day not in hashes for day in reviews):
+        raise DataValidationError("missing historical or qualified Shadow date")
+    if not hashes:
+        raise DataValidationError("no mature Shadow source is available")
+    return _Selection(
+        pd.concat(shadows, ignore_index=True) if shadows else frame.iloc[:0],
+        manifests,
+        hashes,
+        pd.concat(pending, ignore_index=True) if pending else rows.iloc[:0],
+        total,
+        counts,
+    )
+
+
 def _expand_horizons(shadow: DataFrame) -> DataFrame:
     ordinary = shadow.loc[shadow.model_role.ne("multi_horizon_ensemble")].copy()
     ordinary["horizon"] = pd.to_numeric(ordinary.native_horizon, errors="raise").astype(int)
@@ -417,7 +683,7 @@ def _attach_maturity(
     sessions: tuple[str, ...],
     observation_as_of: str,
 ) -> DataFrame:
-    records: list[dict[str, object]] = []
+    records: list[DataFrame] = []
     for (signal_date, horizon), group in frame.groupby(["signal_date", "horizon"], sort=True):
         resolved_signal_date = str(signal_date)
         resolved_horizon = int(str(horizon))
@@ -436,16 +702,13 @@ def _attach_maturity(
         working = group.copy()
         working["expected_entry_date"] = entry_date
         working["expected_exit_date"] = exit_date
-        records.extend(
-            {str(column): value for column, value in record.items()}
-            for record in working.to_dict("records")
-        )
+        records.append(working)
     if not records:
         return frame.iloc[:0].assign(
             expected_entry_date=pd.Series(dtype=str),
             expected_exit_date=pd.Series(dtype=str),
         )
-    return pd.DataFrame.from_records(records)
+    return pd.concat(records, ignore_index=True)
 
 
 def _enforce_append_only(current: DataFrame, history: DataFrame) -> DataFrame:

@@ -930,6 +930,7 @@ class ProductionSettings(BaseModel):
     timezone: str = "Asia/Shanghai"
     market_data_ready_time: str = "18:30"
     scheduler: ProductionSchedulerSettings = Field(default_factory=ProductionSchedulerSettings)
+    shadow_observation_qualifications: tuple[str, ...] = ()
     freshness: ProductionFreshnessSettings = Field(default_factory=ProductionFreshnessSettings)
 
     @model_validator(mode="after")

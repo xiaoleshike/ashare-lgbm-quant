@@ -99,6 +99,7 @@ def _check_stage(active: _Access, operation: str) -> None:
         "execute": "paper_trading_daily",
         "rebalance": "paper_trading_daily",
         "monitor": "monitoring",
+        "performance_observation": "performance_observation",
         "research_agent": "research_agent",
     }
     if active.run_id is None:

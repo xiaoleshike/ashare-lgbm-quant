@@ -198,6 +198,9 @@ The [Shadow publication qualification contract](shadow_publication_qualification
 can evaluate one complete original six-model bundle against one pinned incident.
 It is an offline, separate review workflow. Neither proposal nor review repairs
 the publication, enables a backfill, or changes the scheduler or observation gate.
+For a separately authorized observation-only recovery use the
+[pinned preview and one-batch append](shadow_publication_qualification.md#observation-admission-m542-c4).
+Do not rerun historical production or activate scheduled pins as a side effect.
 
 ## Operations
 

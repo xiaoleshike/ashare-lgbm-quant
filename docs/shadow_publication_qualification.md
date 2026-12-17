@@ -1,4 +1,4 @@
-# Shadow publication qualification (M5.4.2-C1)
+# Shadow publication qualification and observation admission
 
 `shadow_publication_qualification_v1` asks one question: is there a separately
 reviewable original Shadow publication for **one** registered conflict?
@@ -7,8 +7,8 @@ of model, score, horizon, stock, mature label, or a replacement generation.
 
 The [publication incident](production_scheduler.md#register-a-historical-publication-conflict)
 still stands. A proposal is not a decision. A reviewed qualification is not an
-instruction to load observations. No scheduler, observation, monitoring, Paper
-or promotion consumer reads this registry for an exception. No existing
+instruction to load observations. Only the separately enabled observation path
+below can use explicit approved pins. No existing
 observation is deleted or reclassified, including late observations.
 
 ## Evidence needed before a proposal
@@ -96,8 +96,11 @@ Outputs are immutable under `paths.reports/shadow_publication_qualifications/`.
 The content ID binds the contract, implementation, parent kind/ID/manifest
 SHA256, proposal hash, and optional decision hash. The proposal hash covers the
 reconstructed evidence and incident pin. A changed reason or reviewer creates
-a new decision identity. Only the current audited implementation is supported;
-a future change needs explicit compatibility review.
+a new decision identity. New records use the current producer. The locked
+consumer also reconstructs the original producer from commit `cf501b1`:
+two source digests are pinned, the other 19 must still match, and the full
+digest must equal `65def8c041b0beea48059fd4fda8964b86c0716c5abbe78c98a5958ca12707c7`.
+Neither path skips business reconstruction. Further changes need compatibility review.
 
 Staging writes `proposal.json`, `decisions.json`, `review_template.json` and
 `summary.json`, then `manifest.json`. Validate before atomic publication and
@@ -108,5 +111,53 @@ updated. This registry references governed sources; it is not a backup.
 
 Separate versions can coexist. No latest-wins or automatic choice among
 contradictory decisions is defined. Real proposals require a separate go/no-go
-review. Consumer activation, conflict arbitration and any observation writes
-are separate future decisions, not part of C1.
+review. Consumer activation and observation writes are separate decisions.
+
+## Observation admission (M5.4.2-C4)
+
+Use `monitor observation-recovery --help`. Supply one `--as-of YYYYMMDD`
+and repeat `--qualification ID:SHA256` for each explicitly approved **review**
+and its manifest digest. No directories, registry discovery, date substitutions
+or latest-wins. The command defaults to a read-only preview. It does not run
+the daily pipeline, publish monitoring, fetch inputs or change scheduler settings.
+
+1. Choose a new, later, fully covered open cutoff. Check independent ingestion
+   and scheduled writers first. Use only the configured reports, run evidence,
+   writer lock, raw and processed roots. Compare the expected calendar and
+   source inventory separately: observation covers existing Shadow predictions,
+   not a claim that every exchange day has one.
+2. Under a production snapshot, revalidate every named review, proposal, incident
+   and original Shadow, even for not-yet-mature days. Reject pending, declined,
+   duplicate dates, mixed reviews, unexpected seal errors or sidecars. Only the
+   original conflicting run's bound base bundle qualifies. A registered
+   conflict alone cannot admit a source. General production checks still fail.
+3. Reconcile prior immutable observation keys and projections, then take the
+   oldest eight **pending signal dates**, including all their newly mature
+   model/stock/horizon keys. Never select by outcomes or move approved dates
+   ahead. The horizon starts at T+1; immature rows stay outside mature counts.
+   Freeze labels only for selected keys. Require explicit Universe evidence,
+   retain unavailable labels with reasons, and audit raw and Universe partition
+   inventories before/after the build. Late and unverified history stays stored
+   but excluded from prospective aggregation.
+4. Check `coverage`, `timing_counts`, `cumulative_timing`, `qualification_counts`,
+   selected dates and the in-memory monitor aggregation. With separate write
+   authority repeat the identical command **once** with
+   `--apply-preview-sha256` and the returned `preview_sha256`. Rebuild under
+   the configured exclusive lock. A changed plan, empty increment, existing
+   or later cutoff blocks the write. Exit 2 denotes a validation failure;
+   exit 3 denotes lock contention. Do not remove locks or overwrite history.
+5. Check the new manifest and run `monitor performance-validate --as-of YYYYMMDD`
+   for a read-only downstream check. The v2 source identity binds the optional
+   `shadow_selection` screening receipt separately from `shadow_qualifications`
+   for actual consumed dates. Screened dates may contribute zero rows. Consumed
+   dates pin review, proposal, decision, incident, run and original files.
+   Monitoring rebuilds their approvals and predictions under lock; removing
+   a binding cannot turn a registered conflicting source into an ordinary one.
+
+Scheduled admission is **off by default**. Only after separate authorization
+configure `production.shadow_observation_qualifications` as a list of the same
+review pins, retaining pins backing history. Only the locked production
+`performance_observation` stage can use this setting. The manual legacy
+`monitor observe`, ordinary Shadow loader, production seal, Paper, retraining
+and promotion get no exception. A successful one-batch append does not enable
+automatic catch-up, qualify later publications or repair daily reports.

@@ -1116,6 +1116,14 @@ def add_monitor_parser(
         "monitor", help="Inspect immutable production and paper-trading artifacts."
     )
     commands = parser.add_subparsers(dest="monitor_command", required=True)
+    recovery = commands.add_parser(
+        "observation-recovery", help="Preview or append one reviewed Shadow observation batch."
+    )
+    recovery.add_argument("--as-of", required=True)
+    recovery.add_argument("--qualification", action="append", required=True, metavar="ID:SHA256")
+    recovery.add_argument(
+        "--apply-preview-sha256", help="Require this exact preview before appending."
+    )
     run = commands.add_parser("run", help="Publish one read-only monitoring snapshot.")
     run.add_argument("--as-of", required=True, help="Production session in YYYYMMDD.")
     observe = commands.add_parser(
@@ -3680,6 +3688,24 @@ def run_monitor_command(args: argparse.Namespace) -> int:
 
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
+    if args.monitor_command == "observation-recovery":
+        try:
+            recovery_result = PerformanceObservationService(
+                runs_root=production_runs_root(settings.paths.paper_trading),
+                raw_root=settings.paths.parquet_store,
+                processed_root=settings.paths.processed_data,
+                reports_root=settings.paths.reports,
+                config_path=Path(effective_config_path(args.config)),
+                label_settings=settings,
+            ).recover(args.as_of, tuple(args.qualification), args.apply_preview_sha256)
+        except ProductionLockError as error:
+            print(str(error), file=sys.stderr)
+            return 3
+        except (DataValidationError, OSError, ValueError) as error:
+            print(f"observation recovery failed: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(recovery_result, sort_keys=True))
+        return 0
     if args.monitor_command == "observe":
         observation_service = PerformanceObservationService(
             runs_root=production_runs_root(settings.paths.paper_trading),
@@ -3707,6 +3733,7 @@ def run_monitor_command(args: argparse.Namespace) -> int:
         "performance-validate",
     }:
         performance_service = PerformanceMonitoringService(
+            settings=settings,
             runs_root=production_runs_root(settings.paths.paper_trading),
             reports_root=settings.paths.reports,
             config_path=Path(effective_config_path(args.config)),
@@ -3727,6 +3754,9 @@ def run_monitor_command(args: argparse.Namespace) -> int:
                 if args.monitor_command == "performance-status"
                 else performance_service.validate(args.as_of)
             )
+        except ProductionLockError as error:
+            print(str(error), file=sys.stderr)
+            return 3
         except (DataValidationError, OSError, ValueError) as error:
             print(f"performance monitor failed: {error}", file=sys.stderr)
             return 2

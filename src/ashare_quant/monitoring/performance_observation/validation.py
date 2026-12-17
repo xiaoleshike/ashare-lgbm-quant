@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from ashare_quant.monitoring.performance_observation.historical_source import (
 )
 from ashare_quant.monitoring.performance_observation.schemas import SUPPORTED_HORIZONS
 from ashare_quant.orchestration.publication import validate_production_publication
+from ashare_quant.orchestration.publication_seal import PublicationConflictError
 
 type DataFrame = pd.DataFrame
 
@@ -35,12 +37,38 @@ def load_shadow_sources(
 ) -> tuple[DataFrame, list[dict[str, Any]], dict[str, str]]:
     """Load only complete prospective shadow bundles through the cutoff."""
 
-    root = reports_root / "shadow_predictions"
     frames: list[DataFrame] = []
     manifests: list[dict[str, Any]] = []
     source_hashes: dict[str, str] = {}
+    for frame, records, hashes in _shadow_days(
+        reports_root=reports_root,
+        runs_root=runs_root,
+        observation_as_of=observation_as_of,
+        signal_cutoff=signal_cutoff,
+        approved={},
+    ):
+        frames.append(frame)
+        manifests.extend(records)
+        source_hashes.update(hashes)
+    return (
+        pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(),
+        manifests,
+        source_hashes,
+    )
+
+
+def _shadow_days(
+    *,
+    reports_root: Path,
+    runs_root: Path,
+    observation_as_of: str,
+    signal_cutoff: str | None,
+    approved: dict[str, dict[str, Any]],
+) -> Iterator[tuple[DataFrame, list[dict[str, Any]], dict[str, str]]]:
+    """Stream whole days; only the locked observation consumer supplies verified reviews."""
+    root = reports_root / "shadow_predictions"
     if not root.is_dir():
-        return pd.DataFrame(), manifests, source_hashes
+        return
     for directory in sorted(path for path in root.iterdir() if path.is_dir()):
         signal_date = directory.name
         if signal_date > observation_as_of or (
@@ -60,17 +88,36 @@ def load_shadow_sources(
             manifest=manifest,
             signal_date=signal_date,
         )
-        summary = (
-            validate_production_publication(
-                reports_root=reports_root, runs_root=runs_root, as_of=signal_date
+        review = approved.get(signal_date)
+        try:
+            summary = (
+                validate_production_publication(
+                    reports_root=reports_root, runs_root=runs_root, as_of=signal_date
+                )
+                if historical is None
+                else {"run_id": manifest["production_run_id"]}
             )
-            if historical is None
-            else {"run_id": manifest["production_run_id"]}
-        )
+        except PublicationConflictError as exc:
+            if review is None or not exc.differences:
+                raise
+            if (
+                review["signal_date"] != signal_date
+                or file_sha256(directory / "manifest.json") != review["manifest_sha256"]
+                or file_sha256(directory / "predictions.parquet") != review["parquet_file_sha256"]
+                or {p.name for p in directory.iterdir()} != {"manifest.json", "predictions.parquet"}
+            ):
+                raise DataValidationError("qualified Shadow bundle changed") from exc
+            summary = {"run_id": review["production_run_id"]}
+        else:
+            if review is not None:
+                raise DataValidationError("qualified Shadow no longer has its registered conflict")
         if str(summary.get("run_id")) != str(manifest.get("production_run_id")):
             raise DataValidationError(
                 f"shadow production_run_id differs from successful production run: {signal_date}"
             )
+        frames: list[DataFrame] = []
+        manifests: list[dict[str, Any]] = []
+        source_hashes: dict[str, str] = {}
         sources = [("production", directory, manifest)]
         retrained_root = directory / "retrained"
         if retrained_root.is_dir():
@@ -148,10 +195,7 @@ def load_shadow_sources(
                 }
             )
             source_hashes[source_key] = file_sha256(predictions_path)
-    if not frames:
-        return pd.DataFrame(), manifests, source_hashes
-    combined = pd.concat(frames, ignore_index=True)
-    return combined, manifests, source_hashes
+        yield pd.concat(frames, ignore_index=True), manifests, source_hashes
 
 
 def _validate_shadow_manifest(manifest: dict[str, Any], signal_date: str) -> None:
