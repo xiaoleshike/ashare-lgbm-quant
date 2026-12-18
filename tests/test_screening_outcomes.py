@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 import yaml
 from tests.screening_fixture import seal_sources
-from tests.test_labels import label_fixture_inputs
+from tests.test_labels import label_fixture_inputs, observation_label_inputs
 from tests.test_screening_evidence import fixture_settings
 
 from ashare_quant.data.exceptions import DataValidationError
@@ -35,7 +35,7 @@ def _policy(tmp_path, approved=True):
     return policy
 
 
-def outcome_fixture(tmp_path, *, late=False):
+def outcome_fixture(tmp_path, *, late=False, missing_reference=False):
     settings = fixture_settings(tmp_path, 5)
     paths = settings.paths
     day = "20240102"
@@ -110,7 +110,8 @@ def outcome_fixture(tmp_path, *, late=False):
     seal_sources(tmp_path)
     batch = build_evidence(settings, day, run_id)
     # Consult synthetic outcome inputs only after freezing the full pool.
-    for name, data in label_fixture_inputs().items():
+    inputs = label_fixture_inputs() if missing_reference else observation_label_inputs()
+    for name, data in inputs.items():
         if name == "trade_cal":
             continue
         if name == "index_daily":
@@ -260,3 +261,41 @@ def test_no_projection_if_shadow_replaced_or_legacy_artifact(tmp_path):
     shadow.write_bytes(shadow.read_bytes() + b"changed")
     with pytest.raises(DataValidationError, match="hash"):
         outcomes.load_outcomes(settings, batch, batch.exit_session, policy)
+
+
+def test_verified_adjustment_quarantine_reaches_screening_without_becoming_zero(tmp_path):
+    from ashare_quant.labels.validation import validate_label_frame
+
+    settings, batch, directory, policy = outcome_fixture(tmp_path, missing_reference=True)
+    labels = pd.read_parquet(directory / "sources" / "labels.parquet")
+    legacy = validate_label_frame(labels, settings.labels.quantile_buckets, (5,))
+    assert not legacy.ok and "adjustment_chain_conflict" in str(legacy.errors)
+    values = outcomes.load_outcomes(settings, batch, batch.exit_session, policy)
+    assert set(values) == set(batch.codes.values())
+    assert values["000001.SZ"] == {"value": None, "reason": "adjustment_chain_conflict"}
+    assert values["000002.SZ"] == {"value": None, "reason": "missing_entry_price"}
+
+
+def test_legacy_v2_conflict_masked_after_original_receipt_validation(tmp_path):
+    from ashare_quant.monitoring.performance_observation.storage import (
+        observation_source_identity,
+        source_content_hash,
+    )
+
+    settings, batch, directory, policy = outcome_fixture(tmp_path)
+    path = directory / "manifest.json"
+    m = json.loads(path.read_text())
+    # Simulate a batch produced before the reference-chain check existed.
+    del m["label_generation"]["adjustment_policy"]
+    daily = directory / "sources/daily.parquet"
+    quotes = pd.read_parquet(daily)
+    quotes.loc[quotes.ts_code.eq("000001.SZ"), "pre_close"] = 999.0
+    quotes.to_parquet(daily, index=False)
+    m["label_generation"]["input_hashes"]["daily"] = source_content_hash(quotes)
+    m["source_file_hashes"]["daily"] = file_sha256(daily)
+    m["source_identity_hash"] = observation_source_identity(m)
+    atomic_write_json(path, m)
+    original = file_sha256(path)
+    values = outcomes.load_outcomes(settings, batch, batch.exit_session, policy)
+    assert values["000001.SZ"] == {"value": None, "reason": "adjustment_chain_conflict"}
+    assert file_sha256(path) == original

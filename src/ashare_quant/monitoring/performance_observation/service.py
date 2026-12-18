@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ from ashare_quant.monitoring.performance_observation.admission import (
     input_generation,
     rebuild,
     require_roots,
+    verify_batch_prefix,
     verify_bindings,
 )
 from ashare_quant.monitoring.performance_observation.label_inputs import (
@@ -62,6 +64,13 @@ from ashare_quant.monitoring.performance_observation.storage import (
     read_observation_artifact,
     source_content_hash,
 )
+from ashare_quant.monitoring.performance_observation.supplement import (
+    MAX_GROUPS,
+    POLICY,
+    ROOT,
+    parent_manifest,
+    signal_groups,
+)
 from ashare_quant.monitoring.performance_observation.timing import TimingLedger
 from ashare_quant.monitoring.performance_observation.validation import (
     _shadow_days,
@@ -73,16 +82,18 @@ from ashare_quant.orchestration.lock import (
     production_lock,
     production_snapshot,
 )
-from ashare_quant.orchestration.publication_access import _check_stage, _owner
+from ashare_quant.orchestration.publication_access import _owner, require_scheduled_observation
 from ashare_quant.utils.manifest import config_hash, current_git_info, read_manifest
 
 type DataFrame = pd.DataFrame
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
 class _Recovery:
     apply_sha256: str | None
-    generation: str = ""
+    supplement_of: str | None = None
     report: dict[str, Any] = field(default_factory=dict)
 
 
@@ -121,15 +132,13 @@ class PerformanceObservationService:
         active = _owner(self.reports_root, observation_as_of)
         if (
             not active
+            or active.runs.absolute() != self.runs_root.absolute()
             or active.lock.path.absolute()
             != configured_production_lock_path(s.paths.runs).absolute()
         ):
             raise DataValidationError("qualified observation requires production owner")
-        _check_stage(active, "performance_observation")
-        return self._run(
-            observation_as_of,
-            rebuild(s, s.production.shadow_observation_qualifications, observation_as_of),
-        )
+        require_scheduled_observation(active, s.production.timezone)
+        return self._qualified(s, s.production.shadow_observation_qualifications, observation_as_of)
 
     def _require_configured_roots(self, settings: AppSettings) -> None:
         require_roots(settings, self.reports_root, self.runs_root)
@@ -140,7 +149,12 @@ class PerformanceObservationService:
             raise DataValidationError("qualified observation requires configured label sources")
 
     def recover(
-        self, as_of: str, pins: tuple[str, ...], apply_sha256: str | None = None
+        self,
+        as_of: str,
+        pins: tuple[str, ...],
+        apply_sha256: str | None = None,
+        *,
+        supplement_of: str | None = None,
     ) -> dict[str, Any]:
         """Preview or compare-and-append one bounded batch. Never replace a cutoff."""
         s = self.label_settings
@@ -148,8 +162,7 @@ class PerformanceObservationService:
             raise DataValidationError("recovery requires bounded frozen-label observations")
         self._require_configured_roots(s)
         _validate_date(as_of)
-        root = self.reports_root / "performance_observation"
-        plan = _Recovery(apply_sha256)
+        plan = _Recovery(apply_sha256, supplement_of)
         with (
             production_snapshot(s.paths.runs)
             if apply_sha256 is None
@@ -158,22 +171,68 @@ class PerformanceObservationService:
                 command="observation recovery " + as_of,
             )
         ):
-            if root.exists() and any(
-                p.is_symlink() or (p.is_dir() and (not p.name.isdigit() or p.name >= as_of))
-                for p in root.iterdir()
-            ):
-                raise DataValidationError("observation recovery requires a new, later cutoff")
-            plan.generation = input_generation(s)
-            self._run(as_of, rebuild(s, pins, as_of), plan)
+            self._qualified(s, pins, as_of, plan)
         return plan.report
 
-    def _run(
-        self, observation_as_of: str, reviews: Reviews, recovery: _Recovery | None = None
+    def _qualified(
+        self,
+        settings: AppSettings,
+        pins: tuple[str, ...],
+        as_of: str,
+        recovery: _Recovery | None = None,
     ) -> PerformanceObservationResult:
+        """One append policy for the locked production stage and explicit recovery."""
+        _validate_date(as_of)
+        if not 1 <= self.batch_signal_dates <= 8:
+            raise DataValidationError("qualified observation requires a bounded batch (1..8)")
+        supplement = recovery.supplement_of if recovery is not None else None
+        root = self.reports_root / "performance_observation"
+        if root.exists() and any(
+            p.is_symlink()
+            or (
+                p.is_dir()
+                and (
+                    len(p.name) != 8
+                    or not p.name.isdigit()
+                    or p.name > as_of
+                    or (recovery is not None and supplement is None and p.name == as_of)
+                )
+            )
+            for p in root.iterdir()
+        ):
+            raise DataValidationError("observation recovery requires a new, later cutoff")
+        if supplement is not None:
+            parent = parent_manifest(self.reports_root, as_of, supplement)
+            if parent["config_hash"] != config_hash(self.config_path):
+                raise DataValidationError("supplement configuration differs from parent")
+            extra = self.reports_root / ROOT / as_of
+            if extra.is_symlink() or extra.exists():
+                raise DataValidationError("observation supplement already exists")
+        generation = input_generation(settings)
+        return self._run(as_of, rebuild(settings, pins, as_of), recovery, generation)
+
+    def _run(
+        self,
+        observation_as_of: str,
+        reviews: Reviews,
+        recovery: _Recovery | None = None,
+        generation: str | None = None,
+    ) -> PerformanceObservationResult:
+        supplement = recovery.supplement_of if recovery is not None else None
+
+        def check_generation() -> None:
+            assert self.label_settings is not None and generation is not None
+            if supplement is not None:
+                parent = parent_manifest(self.reports_root, observation_as_of, supplement)
+                if config_hash(self.config_path) != parent["config_hash"]:
+                    raise DataValidationError("supplement configuration changed")
+            if input_generation(self.label_settings) != generation:
+                raise DataValidationError("observation input generation changed during build")
+
         _validate_date(observation_as_of)
         destination = self.reports_root / "performance_observation" / observation_as_of
         timing = TimingLedger(self.reports_root, self.runs_root)
-        if self.label_settings is not None:
+        if self.label_settings is not None and supplement is None:
             existing = read_observation_artifact(destination, reviews=reviews)
             if existing is not None:
                 rows, manifest = existing
@@ -181,7 +240,25 @@ class PerformanceObservationService:
                     raise DataValidationError("legacy observation date cannot be upgraded in place")
                 if manifest.get("config_hash") != config_hash(self.config_path):
                     raise DataValidationError("observation configuration changed")
-                timing.audit(rows, manifest)
+                if reviews:
+                    selection_receipt = manifest.get("shadow_selection", {})
+                    if set(selection_receipt.get("screened", {})) != set(reviews):
+                        raise DataValidationError("existing observation screening differs")
+                    previous_lineage: Lineage = {}
+                    _, prior_hashes = load_observation_history(
+                        destination.parent,
+                        before_or_on=observation_as_of,
+                        exclude_date=observation_as_of,
+                        timing=timing,
+                        lineage=previous_lineage,
+                        reviews=reviews,
+                    )
+                    if manifest["history_observation_hashes"] != prior_hashes:
+                        raise DataValidationError("observation history hash bindings differ")
+                    merge_model_lineage(previous_lineage, manifest, rows)
+                    verify_batch_prefix(manifest, timing)
+                    check_generation()
+                timing.audit(rows, manifest, complete_history=bool(reviews))
                 return PerformanceObservationResult(
                     observation_as_of,
                     len(rows),
@@ -195,14 +272,15 @@ class PerformanceObservationService:
         require_observation_session(sessions, observation_as_of)
         maturity_sessions = tuple(date for date in sessions if date <= observation_as_of)
         output_root = self.reports_root / "performance_observation"
-        output_dir = output_root / observation_as_of
+        output_dir = (self.reports_root / ROOT if supplement else output_root) / observation_as_of
         lineage: Lineage = {}
         history, history_hashes = load_observation_history(
             output_root,
             lineage=lineage,
             timing=timing,
             before_or_on=observation_as_of,
-            exclude_date=observation_as_of,
+            exclude_date=None if supplement else observation_as_of,
+            reconcile_adjustments=bool(supplement),
             reviews=reviews,
         )
         cutoff = maturity_sessions[-7] if len(maturity_sessions) >= 7 else "00000000"
@@ -218,7 +296,7 @@ class PerformanceObservationService:
                 cutoff,
                 history,
                 reviews,
-                self.batch_signal_dates,
+                self.batch_signal_dates * (MAX_GROUPS if supplement else 1),
             )
             shadow, shadow_manifests, shadow_hashes = (
                 selection.shadow,
@@ -229,11 +307,12 @@ class PerformanceObservationService:
             total_mature_rows = selection.total
             previously_observed_rows = len(history)
             backlog_rows = total_mature_rows - len(history) - len(candidates)
+            inventory_hash = canonical_payload_hash(shadow_hashes)
             if recovery is not None:
                 recovery.report.update(
                     qualification_counts=selection.counts,
                     qualifications=bindings(reviews, set(reviews)),
-                    shadow_inventory_hash=canonical_payload_hash(shadow_hashes),
+                    shadow_inventory_hash=inventory_hash,
                 )
         else:
             shadow, shadow_manifests, shadow_hashes = load_shadow_sources(
@@ -281,6 +360,40 @@ class PerformanceObservationService:
             for manifest in shadow_manifests
             if str(manifest.get("source_signal_date")) in mature_signal_dates
         ]
+        if supplement is not None:
+            assert recovery is not None
+            parent = parent_manifest(self.reports_root, observation_as_of, supplement)
+            if (
+                inventory_hash != parent["shadow_selection"]["shadow_inventory_hash"]
+                or set(reviews) != set(parent["shadow_selection"]["screened"])
+                or canonical_payload_hash(maturity_sessions) != parent["calendar_hash"]
+                or backlog_rows
+                or len(candidates) != parent["coverage"]["backlog_rows"]
+                or total_mature_rows != parent["coverage"]["total_mature_rows"]
+            ):
+                raise DataValidationError("supplement does not complete pinned mature keys")
+            groups = signal_groups(mature_signal_dates, self.batch_signal_dates)
+            recovery.report.update(
+                policy=POLICY,
+                as_of=observation_as_of,
+                parent_manifest_sha256=supplement,
+                signal_groups=groups,
+                input_generation=generation,
+                previously_observed_rows=len(history),
+                planned_rows=len(candidates),
+                total_mature_rows=total_mature_rows,
+                history=history_hashes,
+            )
+            plan_hash = canonical_payload_hash(recovery.report)
+            recovery.report.update(preview_sha256=plan_hash, published=False)
+            if recovery.apply_sha256 is None:
+                check_generation()
+                return PerformanceObservationResult(
+                    observation_as_of, len(candidates), 0, output_dir, output_dir / "manifest.json"
+                )
+            logger.info("Validated observation prefix and %s pending keys", len(candidates))
+            if recovery.apply_sha256 != plan_hash:
+                raise DataValidationError("observation supplement preview changed")
         model_lineage = build_model_lineage(shadow, shadow_manifests, shadow_hashes)
         source_frames: dict[str, DataFrame] | None = None
         if self.label_settings is None:
@@ -293,7 +406,20 @@ class PerformanceObservationService:
                 processed_root=self.processed_root,
                 settings=self.label_settings,
             )
-        built = _join_labels(candidates, labels, observation_as_of)
+        if supplement:
+            logger.info("Joining %s frozen labels in %s signal groups", len(labels), len(groups))
+            parts = []
+            for group in groups:
+                parts.append(
+                    _join_labels(
+                        candidates.loc[candidates.signal_date.isin(group)],
+                        labels.loc[labels.trade_date.isin(group)],
+                        observation_as_of,
+                    ).loc[:, list(OBSERVATION_COLUMNS)]
+                )
+            built = pd.concat(parts, ignore_index=True)
+        else:
+            built = _join_labels(candidates, labels, observation_as_of)
         new_rows = built if reviews else _enforce_append_only(built, history)
         new_rows = (
             new_rows.loc[:, list(OBSERVATION_COLUMNS)]
@@ -319,6 +445,7 @@ class PerformanceObservationService:
             manifest["schema_version"] = 2
             manifest["label_generation"] = {
                 "contract": "frozen_keys_cutoff_inputs_v1",
+                "adjustment_policy": "quoted_reference_chain_v1",
                 "settings": self.label_settings.labels.model_dump(mode="json"),
                 "input_hashes": {
                     name: source_content_hash(frame) for name, frame in source_frames.items()
@@ -335,23 +462,32 @@ class PerformanceObservationService:
         else:
             manifest["timing_sessions"] = list(maturity_sessions)
         merge_model_lineage(lineage, manifest, new_rows)
-        manifest["shadow_timing"] = timing.audit(new_rows, manifest)
-        if recovery is not None:
+        if reviews:
             # Planning inputs are not grants for this batch or later scheduled runs.
             manifest["shadow_selection"] = {
                 "policy": "oldest_pending_signal_first_v1",
                 "batch_signal_dates": self.batch_signal_dates,
-                "shadow_inventory_hash": recovery.report["shadow_inventory_hash"],
+                "shadow_inventory_hash": inventory_hash,
                 "screened": {
                     day: dict(
                         artifact_id=r["artifact_id"],
                         manifest_sha256=r["review_manifest_sha256"],
                         decision_hash=r["decision_hash"],
-                        **recovery.report["qualification_counts"][day],
+                        **selection.counts[day],
                     )
                     for day, r in reviews.items()
                 },
             }
+            if supplement:
+                manifest["shadow_selection"].update(
+                    policy=POLICY,
+                    preview_sha256=plan_hash,
+                    parent_manifest_sha256=supplement,
+                    signal_groups=groups,
+                    input_generation=generation,
+                )
+            verify_batch_prefix(manifest, timing)
+        manifest["shadow_timing"] = timing.audit(new_rows, manifest)
         if selected := bindings(reviews, mature_signal_dates):
             manifest["shadow_qualifications"] = selected
             verify_bindings(self.reports_root, new_rows, manifest, reviews)
@@ -363,7 +499,7 @@ class PerformanceObservationService:
             "timing_hash": metrics["shadow_timing"]["timing_hash"],
         }
         manifest["source_identity_hash"] = observation_source_identity(manifest)
-        if recovery is not None:
+        if reviews:
             from ashare_quant.monitoring.performance.aggregation import aggregate_performance
             from ashare_quant.monitoring.performance.validation import (
                 validate_observation_frame,
@@ -371,15 +507,15 @@ class PerformanceObservationService:
             )
 
             assert source_frames is not None
-            if new_rows.empty:
+            if recovery is not None and new_rows.empty:
                 raise DataValidationError("no unobserved mature keys to recover")
+            if supplement:
+                logger.info("Checking frozen join and combined monitoring population")
             _verify_frozen_batch(new_rows, manifest, source_frames)
             validate_source_manifest(manifest, observation_as_of)
             validate_observation_frame(combined, observation_as_of)
             monitor, _, _ = aggregate_performance(timing.eligible(combined), lineage)
-            assert self.label_settings is not None
-            if input_generation(self.label_settings) != recovery.generation:
-                raise DataValidationError("observation input generation changed during recovery")
+        if recovery is not None:
             recovery.report.update(
                 as_of=observation_as_of,
                 selected_signal_dates=sorted(mature_signal_dates),
@@ -390,9 +526,10 @@ class PerformanceObservationService:
                 cumulative_timing=timing.summary()["counts"],
                 monitor_groups=len(monitor),
             )
-            digest = canonical_payload_hash(recovery.report)
+            digest = plan_hash if supplement else canonical_payload_hash(recovery.report)
             recovery.report.update(preview_sha256=digest, published=False)
             if recovery.apply_sha256 is None:
+                check_generation()
                 return PerformanceObservationResult(
                     observation_as_of,
                     len(new_rows),
@@ -432,8 +569,11 @@ class PerformanceObservationService:
             raise DataValidationError(
                 f"incomplete performance observation output exists: {output_dir}"
             )
+        if supplement:
+            logger.info("Staging and revalidating immutable observation supplement")
         publish_observation_artifact(
             reviews=reviews,
+            before_publish=check_generation if reviews else None,
             output_dir=output_dir,
             observations=new_rows,
             metrics=metrics,

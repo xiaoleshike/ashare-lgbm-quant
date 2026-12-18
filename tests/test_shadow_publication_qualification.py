@@ -50,7 +50,7 @@ def calendar(settings, *, sunday=0, omit_sunday=False):
     )
 
 
-def fixture(tmp_path, monkeypatch, *, change="", clock="2024-01-05T11:30:00+00:00"):
+def fixture(tmp_path, monkeypatch, *, change="", clock="2024-01-05T11:30:00+00:00", extra_days=()):
     """Produce real temporary stage receipts; no real scores, labels or registry."""
 
     class Clock(datetime):
@@ -63,7 +63,7 @@ def fixture(tmp_path, monkeypatch, *, change="", clock="2024-01-05T11:30:00+00:0
     monkeypatch.setattr(producer, "current_git_info", lambda: dict(commit="a" * 40, dirty=True))
     monkeypatch.setattr(run_manifest, "current_git_info", producer.current_git_info)
     service, prototype = _service(tmp_path)
-    pipeline, _ = make_pipeline(tmp_path, include_paper_trading=True)
+    pipeline, calls = make_pipeline(tmp_path, include_paper_trading=True)
     config = tmp_path / "config.yaml"
     atomic_write_json(
         config,
@@ -92,7 +92,7 @@ def fixture(tmp_path, monkeypatch, *, change="", clock="2024-01-05T11:30:00+00:0
     def score(model, **kwargs):
         return pd.DataFrame(
             dict(
-                trade_date=[DAY, DAY],
+                trade_date=[signal_day, signal_day],
                 ts_code=["000001.SZ", "600000.SH"],
                 prediction_score=[0.8, 0.3],
                 rank=[1, 2],
@@ -114,8 +114,8 @@ def fixture(tmp_path, monkeypatch, *, change="", clock="2024-01-05T11:30:00+00:0
             champion_prediction_hash=file_sha256(path),
             champion_prediction_rows=len(frame),
             universe_hash=universe,
-            feature_manifest_max_date=DAY,
-            universe_manifest_max_date=DAY,
+            feature_manifest_max_date=day,
+            universe_manifest_max_date=day,
             challenger_model_ids={str(h): m.model_id for h, m in models.items()},
             challenger_artifacts_valid=True,
             access_policy="prospective_production",
@@ -191,6 +191,7 @@ def fixture(tmp_path, monkeypatch, *, change="", clock="2024-01-05T11:30:00+00:0
 
     monkeypatch.setattr(service, "predict", produce)
     pipeline.shadow_prediction = service
+    signal_day = DAY
     result = pipeline.run(DAY)
     assert result.status == "success" and read(result.run.manifest_path)["shadow_run_id"]
     pin = file_sha256(root / DAY / "closed_loop" / result.run.run_id / "manifest.json")
@@ -198,6 +199,11 @@ def fixture(tmp_path, monkeypatch, *, change="", clock="2024-01-05T11:30:00+00:0
     if change == "paper":
         (root / "paper_trading_daily" / DAY / "summary.json").write_bytes(b"unrelated")
     incident = register_incident(settings, as_of=DAY, run_id=result.run.run_id, receipt_sha256=pin)
+    for signal_day, timestamp in extra_days:
+        clock = timestamp
+        calls.clear()
+        extra = pipeline.run(signal_day)
+        assert extra.status == "success" and read(extra.run.manifest_path)["shadow_run_id"]
     return settings, incident
 
 

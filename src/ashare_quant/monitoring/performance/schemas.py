@@ -54,6 +54,9 @@ class ObservationSources:
     source_manifests: tuple[dict[str, Any], ...]
     source_hashes: dict[str, str]
     model_lineage: dict[str, dict[str, Any]]
+    restricted_dates: tuple[str, ...] = ()
+    backlog_rows: int | None = None
+    adjustment_exclusions: int = 0
 
 
 @dataclass(frozen=True, slots=True)

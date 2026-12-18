@@ -8,7 +8,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from ashare_quant.config.settings import AppSettings
+from ashare_quant.config.settings import AppSettings, LabelSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.security_identity import (
     SecurityIdentityResolver,
@@ -17,6 +17,8 @@ from ashare_quant.data.security_identity import (
 from ashare_quant.labels.builder import build_label_frame
 from ashare_quant.labels.storage import LABEL_COLUMNS
 from ashare_quant.models.shadow.storage import canonical_payload_hash
+from ashare_quant.monitoring.performance_observation.adjustment import quarantine_adjustments
+from ashare_quant.monitoring.performance_observation.hashing import frame_hash
 from ashare_quant.monitoring.performance_observation.schemas import OBSERVATION_COLUMNS
 
 type DataFrame = pd.DataFrame
@@ -103,14 +105,28 @@ def build_mature_labels(
         if frame.duplicated(source_keys).any():
             raise DataValidationError(f"duplicate observation source keys: {name}")
     require_universe_coverage(candidates, inputs["universe"])
+    result = labels_from_inputs(candidates, inputs, settings.labels)
+    return result, {**inputs, "labels": result}
+
+
+def labels_from_inputs(
+    candidates: DataFrame, inputs: dict[str, DataFrame], policy: LabelSettings
+) -> DataFrame:
+    """Generate and independently replay the mature keys from the frozen inputs."""
     labels: list[pd.DataFrame] = []
     for horizon, group in candidates.groupby("horizon", sort=True):
         built = build_label_frame(
             inputs,
-            settings.labels,
+            policy,
             str(group.signal_date.min()),
             str(group.signal_date.max()),
             (int(str(horizon)),),
+        )
+        built = quarantine_adjustments(
+            built,
+            inputs["daily"],
+            inputs["adj_factor"],
+            quantile_buckets=policy.quantile_buckets,
         )
         keys = (
             group[["signal_date", "ts_code"]]
@@ -124,8 +140,7 @@ def build_mature_labels(
         if selected.horizon.isna().any():
             raise DataValidationError("frozen prediction keys lack signal Universe label rows")
         labels.append(selected.loc[:, list(LABEL_COLUMNS)])
-    result = pd.concat(labels, ignore_index=True)
-    return result, {**inputs, "labels": result}
+    return pd.concat(labels, ignore_index=True)
 
 
 def _join_labels(
@@ -185,17 +200,14 @@ def _join_labels(
     merged["label_status"] = np.where(available, "available", reason)
     merged["future_excess_ret"] = returns
     merged["observation_as_of"] = observation_as_of
-    merged["observation_id"] = merged.apply(
-        lambda row: canonical_payload_hash(
-            {
-                "model_id": str(row["model_id"]),
-                "signal_date": str(row["signal_date"]),
-                "ts_code": str(row["ts_code"]),
-                "horizon": int(row["horizon"]),
-            }
-        ),
-        axis=1,
-    )
+    merged["observation_id"] = [
+        canonical_payload_hash(
+            dict(model_id=str(model), signal_date=str(day), ts_code=str(code), horizon=int(horizon))
+        )
+        for model, day, code, horizon in merged[
+            ["model_id", "signal_date", "ts_code", "horizon"]
+        ].itertuples(index=False, name=None)
+    ]
     return merged
 
 
@@ -213,5 +225,4 @@ def _label_hash(labels: DataFrame) -> str:
     ordered = labels.loc[:, columns].sort_values(
         ["trade_date", "horizon", "ts_code"], kind="mergesort"
     )
-    normalized = ordered.astype(object).where(ordered.notna(), None)
-    return canonical_payload_hash(normalized.to_dict("records"))
+    return frame_hash(ordered)

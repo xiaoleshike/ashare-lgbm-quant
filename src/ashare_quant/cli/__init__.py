@@ -1120,6 +1120,11 @@ def add_monitor_parser(
         "observation-recovery", help="Preview or append one reviewed Shadow observation batch."
     )
     recovery.add_argument("--as-of", required=True)
+    recovery.add_argument(
+        "--supplement-of",
+        metavar="PARENT_MANIFEST_SHA256",
+        help="Preview a complete, immutable supplement to this exact screened cutoff.",
+    )
     recovery.add_argument("--qualification", action="append", required=True, metavar="ID:SHA256")
     recovery.add_argument(
         "--apply-preview-sha256", help="Require this exact preview before appending."
@@ -1200,6 +1205,15 @@ def add_retraining_parser(
     commands = parser.add_subparsers(dest="retraining_command", required=True)
     evaluate = commands.add_parser("evaluate", help="Evaluate all monitored model horizons.")
     evaluate.add_argument("--as-of", required=True, help="Monitoring date in YYYYMMDD.")
+    ordinary = commands.add_parser(
+        "evaluate-ordinary", help="Recompute ordinary trigger decisions without requests."
+    )
+    ordinary.add_argument("--as-of", required=True)
+    ordinary.add_argument(
+        "--include-supplement",
+        action="store_true",
+        help="Require the immutable backlog completion for the same cutoff.",
+    )
     create = commands.add_parser(
         "create-request", help="Create one manually requested governed training request."
     )
@@ -3697,7 +3711,12 @@ def run_monitor_command(args: argparse.Namespace) -> int:
                 reports_root=settings.paths.reports,
                 config_path=Path(effective_config_path(args.config)),
                 label_settings=settings,
-            ).recover(args.as_of, tuple(args.qualification), args.apply_preview_sha256)
+            ).recover(
+                args.as_of,
+                tuple(args.qualification),
+                args.apply_preview_sha256,
+                supplement_of=args.supplement_of,
+            )
         except ProductionLockError as error:
             print(str(error), file=sys.stderr)
             return 3
@@ -4313,6 +4332,14 @@ def run_retraining_command(args: argparse.Namespace) -> int:
             for check in readiness_result.report.check_details:
                 print(f"  {check.status} {check.name}: {check.message}")
             return 0 if readiness_result.report.status == "READY" else 1
+        if args.retraining_command == "evaluate-ordinary":
+            assessment = service.evaluate_ordinary(
+                settings,
+                args.as_of,
+                include_supplement=args.include_supplement,
+            )
+            print(json.dumps(assessment, sort_keys=True, allow_nan=False))
+            return 0
         if args.retraining_command == "evaluate":
             evaluation_result = service.evaluate(args.as_of)
             print(

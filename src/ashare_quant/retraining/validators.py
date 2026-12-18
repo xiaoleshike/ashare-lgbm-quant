@@ -11,6 +11,7 @@ import pandas as pd
 
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.shadow.storage import canonical_payload_hash, file_sha256
+from ashare_quant.monitoring.performance_observation.admission import aggregate_blocker
 from ashare_quant.monitoring.performance_observation.timing import verified_sessions
 from ashare_quant.retraining.schemas import EvidenceReference, RetrainingEvidence
 
@@ -91,6 +92,8 @@ def validate_recorded_evidence(reports_root: Path, evidence: RetrainingEvidence)
     """Recheck request-bound evidence bytes and manifest identities."""
 
     root = reports_root.resolve()
+    if blocker := aggregate_blocker(root, evidence.performance_observation.as_of):
+        raise DataValidationError(blocker)
     for name, reference in (
         ("monitor_snapshot", evidence.monitor_snapshot),
         ("performance_observation", evidence.performance_observation),
@@ -156,6 +159,8 @@ def _validate_observation_lineage(
     as_of: str,
     manifest: dict[str, Any],
 ) -> dict[tuple[str, int], dict[str, int]]:
+    if blocker := aggregate_blocker(reports_root, as_of):
+        raise DataValidationError(blocker)
     hashes = manifest.get("source_observation_hashes")
     if not isinstance(hashes, dict):
         raise DataValidationError("performance manifest lacks observation source hashes")

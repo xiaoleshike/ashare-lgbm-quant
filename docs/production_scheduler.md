@@ -51,6 +51,15 @@ Research Agent and a dated Governance snapshot. Optional components can fail
 even when the daily command succeeds. Weekly operations should run `governance validate-production` and
 `governance validate-recovery`; no timer may approve, apply, or roll back a model.
 
+The separate [Shadow observation admission rules](shadow_publication_qualification.md#scheduled-consumption-safeguards-m542-c51)
+use three approved review pins in `config/default.yaml`. Omitting the list disables
+scheduled admission. An explicit rerun still lacks timer authority.
+With approved pins enabled, check the observation coverage and timing
+receipt, monitoring status and retraining restriction separately: an empty
+backlog does not make observation-only history eligible for retraining.
+When restricted evidence blocks requests, inspect the [ordinary evaluation](retraining_trigger.md#ordinary-observation-evaluation)
+and its separate session counts. The read-only result has no training authority.
+
 ## Read-only schedule reconciliation
 
 Before considering any recovery, run from the project directory with an explicit

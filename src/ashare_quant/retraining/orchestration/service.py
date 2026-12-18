@@ -710,6 +710,7 @@ class RetrainingLifecycleOrchestrator:
         assert snapshot.summary.training_run_id is not None
         assert snapshot.summary.validation_run_id is not None
         progress = track_prospective_observations(
+            settings=self.settings,
             runs_root=production_runs_root(self.settings.paths.paper_trading),
             reports_root=self.settings.paths.reports,
             model_id=snapshot.summary.model_id,

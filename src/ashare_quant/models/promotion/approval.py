@@ -20,6 +20,7 @@ from ashare_quant.models.promotion.review_policy import ReviewPolicy, parse_time
 from ashare_quant.models.promotion.storage import PromotionStorage
 from ashare_quant.models.promotion.validation import validate_bundle
 from ashare_quant.models.shadow.storage import file_sha256
+from ashare_quant.monitoring.performance_observation.admission import aggregate_blocker
 
 type Clock = Callable[[], datetime]
 type ReviewerProvider = Callable[[], str]
@@ -174,8 +175,11 @@ class HumanReviewService:
         if stored_gate is None:
             raise DataValidationError("promotion gate result is missing")
         gate_result, gate_manifest = stored_gate
-        if approving and gate_result.status == "FAIL":
-            raise DataValidationError("FAIL promotion gate cannot be approved")
+        if approving:
+            if gate_result.status == "FAIL":
+                raise DataValidationError("FAIL promotion gate cannot be approved")
+            if blocker := aggregate_blocker(self.reports_root, bundle.request.evidence_cutoff_date):
+                raise DataValidationError(blocker)
         reviewer = self.reviewer_provider()
         requester = bundle.request.requester
         self.policy.validate_reviewer(requester=requester, reviewer=reviewer)

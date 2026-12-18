@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
+from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.promotion.gate_rules import load_promotion_gate_policy
 from ashare_quant.retraining.configuration import RetrainingPolicy, load_retraining_policy
@@ -46,6 +48,23 @@ class RetrainingTriggerService:
             promotion_policy=self.promotion_policy,
             clock=clock,
         )
+
+    def evaluate_ordinary(
+        self, settings: AppSettings, as_of: str, *, include_supplement: bool = False
+    ) -> dict[str, Any]:
+        """Read-only evaluation of revalidated ordinary rows under the shared writer lock."""
+        from ashare_quant.monitoring.performance_observation.admission import monitoring_snapshot
+        from ashare_quant.retraining.ordinary import evaluate_ordinary
+
+        if settings.paths.reports.absolute() != self.reports_root.absolute():
+            raise DataValidationError("ordinary evaluation requires configured reports")
+        with monitoring_snapshot(settings, as_of):
+            return evaluate_ordinary(
+                settings=settings,
+                as_of=as_of,
+                policy=self.policy,
+                include_supplement=include_supplement,
+            )
 
     def evaluate(self, as_of: str) -> RetrainingEvaluationResult:
         """Evaluate every monitored trainable horizon and freeze triggered requests."""

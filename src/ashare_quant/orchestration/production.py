@@ -18,7 +18,7 @@ from ashare_quant.data.ingestion import DataIngestionService
 from ashare_quant.data.quality_logging import append_validation_results
 from ashare_quant.data.security_identity import SecurityIdentityResolver
 from ashare_quant.data.storage import ParquetDataStore
-from ashare_quant.data.validation import DataValidator
+from ashare_quant.data.validation import DataValidator, _memory_usage
 from ashare_quant.features import FeatureBuilder, FeatureStore, FeatureValidator
 from ashare_quant.governance.snapshot import GovernanceSnapshotResult
 from ashare_quant.models.inference import InferenceResult, ProductionInferenceEngine
@@ -27,6 +27,7 @@ from ashare_quant.models.production_observation import (
     ProductionObservationResult,
 )
 from ashare_quant.models.shadow.schemas import ShadowPredictionResult
+from ashare_quant.monitoring.performance_observation.admission import aggregate_blocker
 from ashare_quant.monitoring.performance_observation.service import PerformanceObservationService
 from ashare_quant.monitoring.schemas import MonitoringResult
 from ashare_quant.orchestration.closed_loop import (
@@ -865,9 +866,21 @@ class ProductionPipeline:
     def _observe_performance(self, as_of: str, state: dict[str, Any]) -> StageResult:
         if self.performance_observation is None:
             raise DataValidationError("performance observation service unavailable")
+        memory_start = _memory_usage()
         result = self.performance_observation.run(as_of)
         manifest = json.loads(result.manifest_path.read_text())
         coverage = manifest.get("coverage", {})
+        audit: dict[str, Any] = {}
+        if "shadow_selection" in manifest:
+            timing = json.loads((result.output_dir / "metrics.json").read_bytes())["shadow_timing"]
+            audit = {
+                "screened": manifest["shadow_selection"]["screened"],
+                "batch_timing": manifest["shadow_timing"]["counts"],
+                "cumulative_timing": timing["counts"],
+                "prospective_available": manifest["metrics_summary"]["available_rows"],
+                "original_prospective_available": timing["available"]["ON_TIME"],
+                "aggregate_blocker": aggregate_blocker(self.reports_root, as_of),
+            }
         state["observation_backlog_rows"] = int(coverage.get("backlog_rows", 0))
         state["performance_observation_ready"] = True
         warnings = []
@@ -882,6 +895,9 @@ class ProductionPipeline:
                 "rows": result.observation_rows,
                 "available_rows": result.available_rows,
                 "coverage": coverage,
+                "memory_start": memory_start,
+                "memory_end": _memory_usage(),
+                **audit,
             },
             tuple(warnings),
         )
@@ -942,6 +958,33 @@ class ProductionPipeline:
             )
         if (state or {}).get("observation_backlog_rows", 0):
             raise DataValidationError("observation backlog remains; retraining evaluation blocked")
+        if blocker := aggregate_blocker(self.reports_root, as_of):
+            # Restricted cumulative evidence remains unusable for any request.
+            # A separate evaluation can read verified ordinary rows without issuing one.
+            from ashare_quant.retraining.service import RetrainingTriggerService
+
+            if (
+                blocker.startswith("SHADOW_OBSERVATION_ONLY:")
+                and isinstance(self.retraining, RetrainingTriggerService)
+                and self.performance_observation is not None
+                and self.performance_observation.label_settings is not None
+            ):
+                assessment = self.retraining.evaluate_ordinary(
+                    self.performance_observation.label_settings, as_of
+                )
+                return StageResult(
+                    "success",
+                    metrics={
+                        "component_status": "success",
+                        "evaluation_status": "EVALUATED"
+                        if assessment["decisions"]
+                        else "INSUFFICIENT_OBSERVATIONS",
+                        "request_blocker": blocker,
+                        **assessment,
+                    },
+                    warnings=("Ordinary rows evaluated read-only. " + blocker,),
+                )
+            raise DataValidationError(f"{blocker}; retraining evaluation blocked")
         if self.retraining is None:
             raise DataValidationError("retraining trigger service is unavailable")
         result = self.retraining.evaluate(as_of)

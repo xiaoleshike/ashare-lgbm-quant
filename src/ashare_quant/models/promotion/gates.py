@@ -23,6 +23,7 @@ from ashare_quant.models.promotion.storage import PromotionBundle, PromotionStor
 from ashare_quant.models.promotion.validation import validate_bundle
 from ashare_quant.models.registry import ModelRegistry
 from ashare_quant.models.shadow.storage import canonical_payload_hash, file_sha256
+from ashare_quant.monitoring.performance_observation.admission import aggregate_blocker
 from ashare_quant.monitoring.performance_observation.timing import verified_sessions
 from ashare_quant.utils.manifest import utc_now_iso
 
@@ -405,6 +406,8 @@ class PromotionGateEngine:
             )
         metrics = _load_json(metrics_path)
         try:
+            if blocker := aggregate_blocker(self.reports_root, bundle.request.evidence_cutoff_date):
+                return (_check("observation_scope", "FAIL", blocker, source.sha256),)
             timing = metrics["shadow_timing"]
             sessions = verified_sessions(timing, manifest["observation_as_of"])
             if manifest.get("metrics_summary", {}).get("timing_hash") != timing["timing_hash"]:

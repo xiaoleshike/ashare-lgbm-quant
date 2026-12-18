@@ -38,8 +38,10 @@ from ashare_quant.monitoring.performance_observation.maturity import (
 )
 from ashare_quant.monitoring.performance_observation.schemas import OBSERVATION_COLUMNS
 from ashare_quant.monitoring.performance_observation.service import _join_labels, _label_hash
-from ashare_quant.monitoring.performance_observation.storage import read_observation_artifact
-from ashare_quant.monitoring.performance_observation.timing import TimingLedger
+from ashare_quant.monitoring.performance_observation.storage import (
+    quarantine_legacy_frame,
+    read_ordinary_observations,
+)
 from ashare_quant.monitoring.performance_observation.validation import (
     _validate_shadow_manifest,
     _validate_shadow_rows,
@@ -163,10 +165,10 @@ def _load(settings: AppSettings, batch: Evidence, cutoff: str) -> dict[str, Reco
     if sources.is_dir():
         for path in sources.iterdir():
             _require_contained(path, root)
-    artifact = read_observation_artifact(directory)
-    if artifact is None:
-        raise DataValidationError("incomplete screening observation")
-    frame, manifest = artifact
+    frame, manifest = read_ordinary_observations(
+        directory, settings=settings, runs_root=production_runs_root(settings.paths.paper_trading)
+    )
+    _require(batch.as_of not in manifest.get("shadow_qualifications", {}), "OBSERVATION_ONLY")
     # V1 lacks frozen source bytes. Do not project v2 to the monitor's v1 schema.
     _require(
         manifest["schema_version"] == 2
@@ -201,15 +203,13 @@ def _load(settings: AppSettings, batch: Evidence, cutoff: str) -> dict[str, Reco
     lineage = {m["model_id"]: m for m in manifest["model_lineage"]}
     _require(len(lineage) == len(manifest["model_lineage"]), "duplicate model lineage")
     validate_model_lineage(frame, lineage)
-    timing = TimingLedger(root, production_runs_root(settings.paths.paper_trading))
-    timing.audit(frame, manifest)
     _require(
-        any(
-            rec["signal_date"] == batch.as_of
-            and rec["model_id"] == batch.model_id
-            and rec["horizon"] == 5
-            and rec["status"] == "ON_TIME"
-            for rec in timing.records
+        bool(
+            (
+                frame.signal_date.eq(batch.as_of)
+                & frame.model_id.eq(batch.model_id)
+                & frame.horizon.eq(5)
+            ).any()
         ),
         "Shadow timing",
     )
@@ -236,7 +236,12 @@ def _load(settings: AppSettings, batch: Evidence, cutoff: str) -> dict[str, Reco
     labels = pd.read_parquet(sources / "labels.parquet")
     _require(
         _label_hash(labels) == manifest["label_hash"]
-        and validate_label_frame(labels, settings.labels.quantile_buckets, (5,)).ok,
+        and validate_label_frame(
+            labels,
+            settings.labels.quantile_buckets,
+            (5,),
+            adjustment_policy=manifest["label_generation"].get("adjustment_policy"),
+        ).ok,
         "frozen labels",
     )
     # Replay the production label join on the complete original score universe.
@@ -248,6 +253,7 @@ def _load(settings: AppSettings, batch: Evidence, cutoff: str) -> dict[str, Reco
         expected_exit_date=batch.exit_session,
     )
     expected = _join_labels(keys, labels, cutoff)
+    quarantine_legacy_frame(directory, expected, manifest)
     actual = frame.loc[frame["signal_date"].eq(batch.as_of) & frame["model_id"].eq(batch.model_id)]
     _same_rows(actual, expected, list(OBSERVATION_COLUMNS))
     by_code = {row["ts_code"]: row for row in actual.to_dict("records")}

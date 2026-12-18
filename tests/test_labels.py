@@ -214,6 +214,19 @@ def label_fixture_inputs() -> dict[str, pd.DataFrame]:
     }
 
 
+def observation_label_inputs() -> dict[str, pd.DataFrame]:
+    inputs = label_fixture_inputs()
+    # Keep the fixture's adjusted opens, and supply matching ex-date reference prices.
+    quotes = inputs["daily"].merge(
+        inputs["adj_factor"], on=["ts_code", "trade_date"], how="left", validate="one_to_one"
+    )
+    adjusted = quotes["close"] * quotes["adj_factor"]
+    inputs["daily"]["pre_close"] = (
+        adjusted.groupby(quotes["ts_code"]).shift() / quotes["adj_factor"]
+    )
+    return inputs
+
+
 def default_label_settings() -> LabelSettings:
     return LabelSettings(
         horizons=(3, 5, 10),

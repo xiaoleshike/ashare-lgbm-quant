@@ -1,6 +1,7 @@
 """End-to-end pinned incident -> qualification -> observation -> monitoring."""
 
 import json
+from datetime import datetime
 
 import pandas as pd
 import pytest
@@ -19,12 +20,13 @@ from ashare_quant.monitoring.performance_observation.validation import load_shad
 from ashare_quant.orchestration.lock import production_lock
 from ashare_quant.orchestration.publication import guard_publication
 from ashare_quant.orchestration.publication_access import report_owner
+from ashare_quant.orchestration.scheduler import SchedulerInvocation
 from ashare_quant.orchestration.shadow_qualification import propose, review
 from ashare_quant.utils.manifest import atomic_write_json
 
 
-def setup(root, monkeypatch, choice="APPROVE_SHADOW_FOR_OBSERVATION"):
-    settings, incident = fixture(root, monkeypatch)
+def setup(root, monkeypatch, choice="APPROVE_SHADOW_FOR_OBSERVATION", *, extra_days=()):
+    settings, incident = fixture(root, monkeypatch, extra_days=extra_days)
     conf = root / "config.yaml"
     config = read(conf)
     config["paths"]["processed_data"] = str(root / "processed")
@@ -179,6 +181,32 @@ def test_qualified_day_cannot_be_laundered_as_ordinary(tmp_path, monkeypatch, ca
     assert main(cli[:3] + ["performance-validate", "--as-of", "20240115"]) == 2
 
 
+def scheduled_invocation(runs, day, *, requested=None):
+    invocation = SchedulerInvocation(
+        runs_root=runs,
+        source="systemd_timer",
+        timezone="Asia/Shanghai",
+        requested_as_of=requested,
+        trigger_time=datetime.fromisoformat(day + "T19:30:01+08:00"),
+        service_execution_id="fixture",
+        command="ashare-quant pipeline production",
+    )
+    invocation.resolve(day)
+    return {
+        "scheduler_invocation_id": invocation.invocation_id,
+        **{
+            k: invocation.payload[k]
+            for k in (
+                "invocation_source",
+                "timezone",
+                "resolved_as_of",
+                "scheduler_trigger_time",
+                "service_execution_id",
+            )
+        },
+    }
+
+
 def test_production_opt_in_requires_matching_owner_and_stage(tmp_path, monkeypatch):
     s, a, _ = setup(tmp_path, monkeypatch)
     settings = s.model_copy(
@@ -217,6 +245,20 @@ def test_production_opt_in_requires_matching_owner_and_stage(tmp_path, monkeypat
         with pytest.raises(DataValidationError, match="OWNER_MISMATCH"):
             obs.run(day)
         atomic_write_json(path, dict(run, current_stage="performance_observation"))
+        with pytest.raises(DataValidationError, match="scheduled"):
+            obs.run(day)
+        for requested in (day, None):
+            atomic_write_json(
+                path,
+                dict(
+                    run,
+                    current_stage="performance_observation",
+                    **scheduled_invocation(s.paths.runs, day, requested=requested),
+                ),
+            )
+            if requested:
+                with pytest.raises(DataValidationError, match="scheduled"):
+                    obs.run(day)
         assert obs.run(day).observation_rows == 6
         assert obs.run(day).idempotent
         atomic_write_json(path, run)

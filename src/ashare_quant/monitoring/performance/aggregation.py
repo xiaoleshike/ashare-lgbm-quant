@@ -41,10 +41,8 @@ def aggregate_performance(
         model_role = str(key[1])
         model_origin = str(key[2])
         horizon = int(str(key[3]))
-        group = available.loc[
-            available["model_id"].astype(str).eq(model_id)
-            & available["model_origin"].astype(str).eq(model_origin)
-            & pd.to_numeric(available["horizon"], errors="coerce").eq(horizon)
+        group = all_group.loc[
+            all_group["label_status"].eq("available") & all_group["future_excess_ret"].notna()
         ]
         group_daily = daily.loc[
             daily["model_id"].astype(str).eq(model_id)

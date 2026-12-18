@@ -25,7 +25,7 @@ can alter a deployed model.
 
 ## Evidence
 
-The engine reads only the completed date under `reports/model_monitor/YYYYMMDD/` and the immutable
+The request-producing engine reads only the completed date under `reports/model_monitor/YYYYMMDD/` and the immutable
 performance-observation manifests already referenced by its performance monitor. It validates:
 
 - monitor, performance, and alert artifact identities;
@@ -90,3 +90,39 @@ training automatically.
 `pipeline production` invokes `retraining_evaluation` after Monitoring. It is a soft stage: source
 or trigger failures are recorded as warnings and cannot change production success, candidates,
 Paper Trading, Champion, or Registry state.
+
+## Ordinary observation evaluation
+
+A screened publication can be authorized solely for observation. Once such
+evidence enters a cumulative metric, the metric remains ineligible for
+requests and promotion even if the backlog reaches zero. The production
+stage can still evaluate a separately reconstructed ordinary population.
+The command below shows the read-only interface.
+
+```bash
+.venv/bin/ashare-quant --config config/default.yaml retraining evaluate-ordinary --help
+```
+
+Pass the monitor date with `--as-of`. Use `--include-supplement` only for
+the same date as an explicitly completed backlog. Earlier supplements are
+included automatically. The original monitor and all of its observation
+bindings must verify. The same-day supplement extends the original evidence
+under its own parent hash. A missing same-day observation, nonzero backlog,
+missing supplement when requested or stale health evidence blocks evaluation.
+
+This command validates the full observation history, including frozen label
+inputs, under the production snapshot lock. It aggregates only ordinary
+`ON_TIME` trainable targets. It removes restricted signal dates,
+qualification-only rows and ensembles before recomputing IC and decay.
+Unavailable labels never count as zero returns. It replays drift from the
+frozen deployment samples and checks active model-health alerts against
+the published alert evidence. Mixed performance and account alerts remain
+visible in the monitor and are excluded here.
+
+The existing horizon and session policy determines the decisions.
+`TRIGGERED` in `mode=ordinary_read_only` records a diagnostic signal.
+`requests_created` is always zero. No cooldown is consumed. No request,
+model, training job or deployment is created. The scheduled stage records
+these results in its closed-loop metrics with `request_blocker` when
+restricted history prevents ordinary request creation. The original
+`evaluate`, manual requests and promotion checks keep their restrictions.

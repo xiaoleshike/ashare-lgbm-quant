@@ -154,10 +154,135 @@ the daily pipeline, publish monitoring, fetch inputs or change scheduler setting
    Monitoring rebuilds their approvals and predictions under lock; removing
    a binding cannot turn a registered conflicting source into an ordinary one.
 
-Scheduled admission is **off by default**. Only after separate authorization
-configure `production.shadow_observation_qualifications` as a list of the same
+The schema defaults to no pins. The repository's `config/default.yaml` enables
+scheduled admission with three approved reviews. A deployment lacking those
+local receipts fails admission. Only after separate authorization configure `production.shadow_observation_qualifications` as a list of the same
 review pins, retaining pins backing history. Only the locked production
 `performance_observation` stage can use this setting. The manual legacy
 `monitor observe`, ordinary Shadow loader, production seal, Paper, retraining
 and promotion get no exception. A successful one-batch append does not enable
 automatic catch-up, qualify later publications or repair daily reports.
+
+## Scheduled consumption safeguards (M5.4.2-C5.1)
+
+New deployments without review approval should start with an empty pin list.
+There is no new timer or catch-up loop. A pending incident,
+a qualification registry, or a previous manual append does not activate it.
+
+With explicit pins, only the configured production writer at the observation
+stage can take one batch. Require the live scheduler invocation and production
+run to agree on the automatic command, invocation ID, trigger, source, service
+execution ID, timezone and resolved session. The trigger must be in the
+repository's weekday production slot (19:30 or later local time), on the same
+date; a slot is not proof of an open session. An explicit date, manual run,
+dry run or early persistent catch-up does not get this exception. This is
+operational provenance, not authentication of the OS user. Explicit recovery
+still needs its own preview, apply digest and write authority.
+
+Both paths revalidate all pinned reviews and the exchange calendar, reconcile
+the append-only history, and select at most eight earliest pending **signal**
+dates. A later batch at a newer cutoff may add another horizon for a signal.
+Do not insert before a later cutoff. The scheduled path may reuse the verified
+same cutoff or publish a valid empty increment; explicit recovery may do neither.
+Before publication, verify the frozen label join and combined frame, exercise
+the monitor aggregation, and reread the staging tree. Rehash the six input
+inventories immediately before rename; a change aborts the append. This detects
+changed inputs, not a transient write that is reverted between the two checks.
+Do not overlap independent ingestion with the production writer.
+
+Read the run-specific closed-loop stage, not just the process exit code:
+
+- Check `duration_seconds`, `memory_start` and `memory_end`. RSS is a sample;
+  HWM is the process high-water mark, not an observation-only peak.
+- Reconcile `total_mature_rows = previously_observed_rows + new_mature_rows
+  + backlog_rows`. Between successive cutoffs, previous backlog plus the
+  increase in total mature rows must equal the new batch plus remaining backlog.
+  Inspect each screened date's mature, previously observed and selected counts.
+  A zero selection binds the screening decision, not a grant for any rows.
+- Check `batch_timing`, `cumulative_timing` and `prospective_available` separately.
+  LATE and UNVERIFIED rows remain in history and never contribute to prospective
+  metrics. Missing labels are not zero returns. Monitoring checks the screened
+  pins, actual consumed bindings, historical counts and timing prefix on read.
+- `aggregate_blocker` is diagnostic. A backlog at the cutoff blocks retraining;
+  any consumption of a restricted Shadow blocks reuse of cumulative metrics
+  (`SHADOW_OBSERVATION_ONLY`) even after an empty increment or zero backlog.
+  Check the retraining component warning and reason independently of monitoring
+  success. Both automatic and manual requests, recorded request checks and
+  promotion gates enforce the restriction. No trigger policy is enabled here.
+  Row-based lifecycle, qualification and screening consumers validate the
+  original batch before selecting only ordinary ON_TIME rows. They retain
+  their own exact lineage, session and research-window requirements.
+
+Before a separately authorized canary, recheck the pins, writer window, calendar,
+latest *covered* session and Universe/input coverage under the configured lock.
+Do not decide the cutoff by directory order. Stop on a changed dependency,
+unexpected component failure or a reconciliation discrepancy. A blocked trigger
+does not authorize retrying a successful production date.
+
+## Completing a frozen backlog
+
+An explicit recovery can complete the remaining mature keys of **one** already
+screened cutoff. This path requires the exact SHA-256 of the original observation
+manifest, an outstanding backlog, the original review pins, identical configuration,
+calendar and Shadow inventory, and no later observation cutoff. The normal scheduled
+path and plain recovery retain their existing eight-day limit and date rules.
+
+Inspect the interfaces with these read-only commands.
+
+```bash
+.venv/bin/ashare-quant --config config/default.yaml monitor observation-recovery --help
+.venv/bin/ashare-quant --config config/default.yaml retraining evaluate-ordinary --help
+```
+
+1. Run the existing preview with the approved pins, adding
+   `--supplement-of` followed by the SHA-256 of the explicit parent manifest.
+   The supplement preview binds the source generation, historical hashes, calendar
+   via the parent, screened reviews and the pending population **before** joining
+   any new outcomes. Its digest identifies this plan. No new labels are published
+   by a preview. A single publication accepts up to 12 chronological groups of
+   up to eight pending signal dates, with all mature horizons for each date.
+   It must consume the entire parent backlog. A partial plan fails.
+2. Verify that previously observed rows plus planned rows equal total mature
+   rows and that the source session set is the intended one. Existing predictions
+   determine the population. Missing Shadow dates cannot be reconstructed from
+   later quotes. A production replay is outside this procedure.
+3. With write authority, repeat the preview command once with
+   `--apply-preview-sha256` and the exact digest. The writer reconstructs the
+   plan under the configured exclusive production lock. It validates labels,
+   ranks, identity and publication timing, exercises cumulative monitoring,
+   rereads staging, then rechecks the input inventory before atomic publication.
+   A stale plan, lock conflict, existing supplement or validation failure prevents
+   publication. Never delete an original or supplemental batch for a retry.
+4. Verify the receipt and the manifest in
+   `reports/performance_observation_supplements/YYYYMMDD/`. Its hash-bound selection
+   policy is `complete_frozen_backlog_v1`. The parent stays unchanged and
+   the original same-day monitor is reproducible. The next scheduled observation
+   includes both the original and the supplement in its history, using the
+   additional key `YYYYMMDD+supplement`. Missing, reordered or altered history
+   blocks subsequent use. A same-day [ordinary evaluation](retraining_trigger.md#ordinary-observation-evaluation)
+   must explicitly request the supplement.
+
+### Adjusted-price consistency
+
+New frozen observation batches record `quoted_reference_chain_v1`. For each
+holding interval, compare the prior quoted close times its factor with the
+current reference close times its factor on each quote after entry through
+exit. The tolerance reflects half a cent for the reference price, half of
+0.0001 for each factor and floating-point rounding. A break on entry is
+outside the holding interval. If the whole reference column is absent, a
+change in scale cannot be verified. A missing quote does not establish a
+suspension. The check makes no inference about corporate actions.
+
+An affected available label keeps its prediction key with null outcomes
+and reason `adjustment_chain_conflict`. Earlier reasons remain intact.
+Recompute cross-sectional ranks before filtering to prediction keys. The
+reader verifies the frozen price replay and joins. When a supplement is
+included, earlier v2 batches are validated against their original receipts
+first. In memory, mask any previously available conflicting targets using
+only their own frozen sources. Original timing receipts retain the originally
+published availability. The ordinary evaluation reports the additional
+historical exclusions separately. Single-batch consumers (lifecycle, qualification
+and screening outcomes) also mask conflicting legacy targets after checking
+the original receipt. They still use primary batches only. A supplement grants
+no additional training or qualification authority. These checks leave intact every raw price,
+a feature, a prediction, a historical report or the research labels store.

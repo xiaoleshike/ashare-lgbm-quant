@@ -90,15 +90,7 @@ def _aggregate_metrics(frame: DataFrame, daily: DataFrame) -> list[dict[str, Any
             "model_role": model_role,
             "model_origin": model_origin,
             "horizon": horizon,
-            "rows": int(
-                len(
-                    frame.loc[
-                        frame["model_id"].eq(model_id)
-                        & frame["model_origin"].eq(model_origin)
-                        & frame["horizon"].eq(horizon)
-                    ]
-                )
-            ),
+            "rows": int(group["observations"].sum()),
             "sessions": len(group),
             "pearson_ic": float(pearson.mean()) if not pearson.empty else None,
             "rank_ic": rank_mean,

@@ -251,8 +251,11 @@ In performance metrics, `universe_hash` retains a single shared hash or, for
 multiple pools, hashes the distinct `(signal_date, universe_hash)` records sorted
 by date, including observations with unavailable labels.
 
-At most eight pending signal dates are processed per invocation in chronological
-order. The coverage record reconciles total mature keys, previously observed keys,
+Scheduled observations process up to eight pending signal dates in chronological
+order. A separately authorized [immutable supplement](shadow_publication_qualification.md#completing-a-frozen-backlog)
+can complete the pinned backlog for a published cutoff. The old monitor retains
+its original population. Check the supplement and [ordinary evaluation](retraining_trigger.md#ordinary-observation-evaluation)
+for the completed population. The coverage record reconciles total mature keys, previously observed keys,
 new rows and remaining backlog. A failed observation stage blocks that invocation's
 monitoring and retraining evaluation. Backlog permits coverage monitoring but blocks
 retraining evaluation until catch-up completes. Empty performance tables explicitly

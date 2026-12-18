@@ -9,8 +9,6 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
-
 from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.shadow.storage import canonical_payload_hash, file_sha256
@@ -64,6 +62,11 @@ class PerformanceMonitoringService:
                 f"Shadow timing: LATE={counts['LATE']} UNVERIFIED={counts['UNVERIFIED']} "
                 "excluded from prospective evaluation"
             )
+        if sources.adjustment_exclusions:
+            warnings.append(
+                f"Historical adjustment conflicts masked after receipt verification: "
+                f"{sources.adjustment_exclusions} observations"
+            )
         summary = build_performance_summary(
             as_of=as_of,
             metrics=metrics,
@@ -71,6 +74,14 @@ class PerformanceMonitoringService:
             warnings=warnings,
         )
         git = current_git_info()
+        # A daily ensemble has its own model ID. Hash each group once without
+        # rescanning millions of unrelated rows for every daily identity.
+        observation_hashes = {
+            (str(model), str(origin), int(str(horizon))): logical_observation_hash(group)
+            for (model, origin, horizon), group in eligible.groupby(
+                ["model_id", "model_origin", "horizon"], sort=False
+            )
+        }
         models = [
             {
                 "model_id": str(row["model_id"]),
@@ -79,15 +90,9 @@ class PerformanceMonitoringService:
                 "horizon": int(row["horizon"]),
                 "feature_hash": str(row["feature_hash"]),
                 "universe_hash": str(row["universe_hash"]),
-                "observation_hash": logical_observation_hash(
-                    eligible.loc[
-                        eligible["model_id"].astype(str).eq(str(row["model_id"]))
-                        & eligible["model_origin"].astype(str).eq(str(row["model_origin"]))
-                        & pd.to_numeric(eligible["horizon"], errors="coerce").eq(
-                            int(row["horizon"])
-                        )
-                    ]
-                ),
+                "observation_hash": observation_hashes[
+                    (str(row["model_id"]), str(row["model_origin"]), int(row["horizon"]))
+                ],
                 "source_models": sources.model_lineage[str(row["model_id"])]["source_models"],
                 "fusion_method": sources.model_lineage[str(row["model_id"])]["fusion_method"],
                 "parent_model_id": sources.model_lineage[str(row["model_id"])]["parent_model_id"],

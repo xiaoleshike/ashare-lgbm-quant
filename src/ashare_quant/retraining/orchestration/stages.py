@@ -8,12 +8,12 @@ from typing import Any, cast
 
 import pandas as pd
 
+from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.promotion.gate_rules import PromotionGatePolicy
 from ashare_quant.models.shadow.storage import canonical_payload_hash, file_sha256
-from ashare_quant.monitoring.performance.validation import validate_source_manifest
-from ashare_quant.monitoring.performance_observation.storage import read_observation_artifact
-from ashare_quant.monitoring.performance_observation.timing import TimingLedger
+from ashare_quant.monitoring.performance_observation.admission import aggregate_blocker
+from ashare_quant.monitoring.performance_observation.storage import read_ordinary_observations
 from ashare_quant.retraining.orchestration.schemas import (
     EvidenceReference,
     ObservationProgress,
@@ -31,6 +31,7 @@ def track_prospective_observations(
     required_sessions: int,
     accepted_shadow_run_ids: tuple[str, ...] = (),
     runs_root: Path | None = None,
+    settings: AppSettings | None = None,
 ) -> ObservationProgress:
     """Count only mature available observations with exact retrained lineage."""
 
@@ -39,14 +40,9 @@ def track_prospective_observations(
     artifacts: dict[str, str] = {}
     hashes: dict[str, str] = {}
     accepted = set(accepted_shadow_run_ids)
-    timing = TimingLedger(reports_root, runs_root)
     if root.is_dir():
         for directory in sorted(path for path in root.iterdir() if path.is_dir()):
-            artifact = read_observation_artifact(directory)
-            if artifact is None:
-                raise DataValidationError(f"incomplete observation artifact: {directory}")
-            frame, manifest = artifact
-            validate_source_manifest(manifest, directory.name)
+            frame, _ = read_ordinary_observations(directory, settings=settings, runs_root=runs_root)
             _require_observation_columns(frame)
             selected = frame.loc[
                 frame["model_id"].astype(str).eq(model_id)
@@ -64,10 +60,6 @@ def track_prospective_observations(
             unknown = sorted(set(selected["shadow_run_id"].astype(str)) - accepted)
             if unknown:
                 raise DataValidationError(f"observation contains unknown shadow_run_id: {unknown}")
-            timing.audit(frame, manifest)
-            selected = timing.eligible(selected)
-            if selected.empty:
-                continue
             frames.append(selected)
             key = f"performance_observation:{directory.name}"
             path = directory / "manifest.json"
@@ -257,6 +249,8 @@ def _matching_performance(
     cutoff: str | None,
 ) -> Path | None:
     if cutoff is None:
+        return None
+    if aggregate_blocker(reports_root, cutoff):
         return None
     path = reports_root / "model_monitor" / cutoff / "performance" / "manifest.json"
     if not path.is_file():

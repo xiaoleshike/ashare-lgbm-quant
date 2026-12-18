@@ -566,7 +566,14 @@ def test_gate_critical_candidate_alert_blocks_promotion(tmp_path: Path) -> None:
     assert result.status == "FAIL"
 
 
-@pytest.mark.parametrize("mode", ["insufficient", "missing_timing", "late"])
+def _restrict_observation_history(reports_root: Path) -> None:
+    _write(
+        reports_root / "performance_observation" / "20260728" / "manifest.json",
+        {"observation_as_of": "20260728", "shadow_qualifications": {"20260701": {}}},
+    )
+
+
+@pytest.mark.parametrize("mode", ["insufficient", "missing_timing", "late", "restricted_history"])
 def test_gate_insufficient_prospective_observation_fails(tmp_path: Path, mode: str) -> None:
     models_root = tmp_path / "models"
     reports_root = tmp_path / "reports"
@@ -579,6 +586,8 @@ def test_gate_insufficient_prospective_observation_fails(tmp_path: Path, mode: s
         metrics["mature_sessions"] = 5
     elif mode == "missing_timing":
         metrics.pop("shadow_timing")
+    elif mode == "restricted_history":
+        _restrict_observation_history(reports_root)
     else:
         from ashare_quant.monitoring.performance_observation.timing import _summarize
 
@@ -601,6 +610,12 @@ def test_gate_insufficient_prospective_observation_fails(tmp_path: Path, mode: s
     )
 
     assert result.status == "FAIL"
+    if mode == "restricted_history":
+        stored = json.loads((result.output_dir / "gate_result.json").read_bytes())
+        assert any(
+            check["name"] == "observation_scope" and check["status"] == "FAIL"
+            for check in stored["checks"]
+        )
 
 
 @pytest.mark.parametrize(
@@ -725,6 +740,33 @@ def _review_ready(
         clock=clock,  # type: ignore[arg-type]
     )
     return service, request, models_root, reports_root
+
+
+def test_gate_replay_rejects_new_observation_restriction_without_overwrite(tmp_path: Path) -> None:
+    _, request, models_root, reports_root = _review_ready(tmp_path)
+    gate = PromotionGateEngine(models_root=models_root, reports_root=reports_root)
+    output = reports_root / "promotion_gate" / request.request_id
+    before = {p.name: file_sha256(p) for p in output.iterdir()}
+    _restrict_observation_history(reports_root)
+
+    with pytest.raises(DataValidationError, match="immutable evaluation"):
+        gate.evaluate(request.request_id)
+
+    assert {p.name: file_sha256(p) for p in output.iterdir()} == before
+
+
+def test_new_observation_restriction_blocks_approval_but_allows_rejection(tmp_path: Path) -> None:
+    review, request, models_root, reports_root = _review_ready(tmp_path)
+    registry = models_root / "registry.json"
+    before = registry.read_bytes()
+    _restrict_observation_history(reports_root)
+
+    with pytest.raises(DataValidationError, match="SHADOW_OBSERVATION_ONLY"):
+        review.approve(request.request_id, "Attempt with historical PASS.")
+
+    assert not (request.output_dir / "approval_events").exists()
+    assert review.reject(request.request_id, "Restricted observations.").status == "REJECTED"
+    assert registry.read_bytes() == before
 
 
 def test_approval_is_append_only_and_modifies_no_governed_artifact(tmp_path: Path) -> None:
@@ -954,6 +996,38 @@ def _apply_service(
         production_lock_path=tmp_path / "runs" / ".production.lock",
         clock=clock,  # type: ignore[arg-type]
     )
+
+
+def test_new_observation_restriction_blocks_approved_apply(tmp_path: Path) -> None:
+    request, models_root, reports_root, _ = _approved_ready(tmp_path)
+    service = _apply_service(tmp_path, models_root, reports_root)
+    registry = models_root / "registry.json"
+    before = registry.read_bytes()
+    _restrict_observation_history(reports_root)
+
+    with pytest.raises(DataValidationError, match="SHADOW_OBSERVATION_ONLY"):
+        service.dry_run(request.request_id)
+    with pytest.raises(DataValidationError, match="SHADOW_OBSERVATION_ONLY"):
+        service.apply(request.request_id)
+
+    assert registry.read_bytes() == before
+    assert not (request.output_dir / "apply").exists()
+    assert not (models_root / "registry_versions").exists()
+    assert not (models_root / "champion_history").exists()
+
+
+def test_committed_apply_remains_idempotent_after_observation_restriction(tmp_path: Path) -> None:
+    request, models_root, reports_root, _ = _approved_ready(tmp_path)
+    service = _apply_service(tmp_path, models_root, reports_root)
+    applied = service.apply(request.request_id)
+    registry = models_root / "registry.json"
+    before = registry.read_bytes()
+    _restrict_observation_history(reports_root)
+
+    replay = service.apply(request.request_id)
+
+    assert replay.idempotent and replay.apply_id == applied.apply_id
+    assert registry.read_bytes() == before
 
 
 def test_approved_request_applies_with_versions_and_champion_history(tmp_path: Path) -> None:

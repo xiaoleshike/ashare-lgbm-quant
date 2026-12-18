@@ -18,6 +18,7 @@ from ashare_quant.models.promotion.storage import PromotionBundle, PromotionStor
 from ashare_quant.models.promotion.validation import validate_bundle
 from ashare_quant.models.registry import ModelRegistry, RegisteredModel
 from ashare_quant.models.shadow.storage import file_sha256
+from ashare_quant.monitoring.performance_observation.admission import aggregate_blocker
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +55,8 @@ def validate_apply_preconditions(
     gate_result, gate_manifest = stored_gate
     if gate_result.status not in {"PASS", "REVIEW_REQUIRED"}:
         raise DataValidationError(f"promotion gate status cannot be applied: {gate_result.status}")
+    if blocker := aggregate_blocker(reports_root, bundle.request.evidence_cutoff_date):
+        raise DataValidationError(blocker)
     if gate_manifest.source_request_manifest_hash != file_sha256(
         bundle.output_dir / "manifest.json"
     ):

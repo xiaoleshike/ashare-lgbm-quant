@@ -164,6 +164,8 @@ def validate_label_frame(
     frame: DataFrame,
     quantile_buckets: int,
     expected_horizons: tuple[int, ...] | None = None,
+    *,
+    adjustment_policy: str | None = None,
 ) -> LabelValidationResult:
     """Validate one label frame."""
 
@@ -224,7 +226,13 @@ def validate_label_frame(
         errors.append("available labels must have empty label_unavailable_reason")
     if reason.loc[unavailable].eq("").any():
         errors.append("unavailable labels must have label_unavailable_reason")
-    unknown_reasons = sorted(set(reason.loc[unavailable]) - UNAVAILABLE_REASONS - {""})
+    # Only the replayed observation contract has a reference-price quarantine.
+    allowed_reasons = UNAVAILABLE_REASONS
+    if adjustment_policy == "quoted_reference_chain_v1":
+        allowed_reasons = allowed_reasons | {"adjustment_chain_conflict"}
+    elif adjustment_policy is not None:
+        errors.append("unknown observation adjustment policy")
+    unknown_reasons = sorted(set(reason.loc[unavailable]) - allowed_reasons - {""})
     if unknown_reasons:
         errors.append(f"unknown label_unavailable_reason values: {unknown_reasons}")
 

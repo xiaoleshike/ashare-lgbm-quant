@@ -6,9 +6,11 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime, time
 from functools import wraps
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
+from zoneinfo import ZoneInfo
 
 from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.exceptions import DataValidationError
@@ -86,7 +88,7 @@ def require_report_source(root: Path, day: str) -> None:
     )
 
 
-def _check_stage(active: _Access, operation: str) -> None:
+def _check_stage(active: _Access, operation: str) -> dict[str, Any]:
     stages = {
         "predict": "model_predict",
         "candidates": "strategy_candidates",
@@ -114,6 +116,54 @@ def _check_stage(active: _Access, operation: str) -> None:
         or run.get("current_stage") != stages[operation]
     ):
         raise DataValidationError("PUBLICATION_OWNER_MISMATCH: wrong pipeline stage")
+    return run
+
+
+def require_scheduled_observation(active: _Access, timezone: str) -> None:
+    """Do not grant a manual production rerun the timer's catch-up allowance."""
+    run = _check_stage(active, "performance_observation")
+    invocation = run.get("scheduler_invocation_id")
+    error = "qualified observation requires a scheduled production invocation"
+    if not isinstance(invocation, str) or not invocation or Path(invocation).name != invocation:
+        raise DataValidationError(error)
+    path = active.runs / "scheduler" / active.day / f"{invocation}.json"
+    if path.is_symlink() or not path.is_file():
+        raise DataValidationError(error)
+    receipt = _read_json(path, "scheduled observation")
+    try:
+        trigger = datetime.fromisoformat(receipt["scheduler_trigger_time"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise DataValidationError(error) from exc
+    local = trigger.astimezone(ZoneInfo(timezone))
+    if (
+        receipt.get("artifact_name") != "scheduler_invocation"
+        or receipt.get("schema_version") != 1
+        or receipt.get("invocation_id") != invocation
+        or receipt.get("invocation_source") != "systemd_timer"
+        or not isinstance(receipt.get("service_execution_id"), str)
+        or not receipt["service_execution_id"].strip()
+        or receipt.get("command") != "ashare-quant pipeline production"
+        or receipt.get("requested_as_of", "") is not None
+        or receipt.get("resolved_as_of") != active.day
+        or receipt.get("timezone") != timezone
+        or receipt.get("status") != "running"
+        or receipt.get("skipped") is not False
+        or trigger.utcoffset() is None
+        or local.strftime("%Y%m%d") != active.day
+        or local.weekday() >= 5
+        or local.time() < time(19, 30)
+        or any(
+            run.get(k) != receipt.get(k)
+            for k in (
+                "scheduler_trigger_time",
+                "service_execution_id",
+                "invocation_source",
+                "timezone",
+                "resolved_as_of",
+            )
+        )
+    ):
+        raise DataValidationError(error)
 
 
 def require_paper_source(root: Path, day: str, summary: Path | None) -> None:

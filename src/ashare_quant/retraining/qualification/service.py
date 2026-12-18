@@ -16,11 +16,9 @@ from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.compute import resolve_training_backend
 from ashare_quant.models.shadow.storage import canonical_payload_hash, file_sha256
-from ashare_quant.monitoring.performance.validation import validate_source_manifest
 from ashare_quant.monitoring.performance_observation.storage import (
-    read_observation_artifact,
+    read_ordinary_observations,
 )
-from ashare_quant.monitoring.performance_observation.timing import TimingLedger
 from ashare_quant.orchestration.lock import production_lock, production_runs_root
 from ashare_quant.retraining.execution.schemas import (
     CandidateRegistration,
@@ -900,16 +898,14 @@ class OperationalQualificationService:
         paths: list[str] = []
         hashes: dict[str, str] = {}
         root = self.settings.paths.reports / "performance_observation"
-        timing = TimingLedger(root.parent, production_runs_root(self.settings.paths.paper_trading))
         if not root.is_dir():
             return 0, paths, hashes
         for path in sorted(root.glob("*/observation.parquet")):
-            artifact = read_observation_artifact(path.parent)
-            if artifact is None:
-                raise DataValidationError(
-                    f"incomplete performance observation artifact: {path.parent}"
-                )
-            frame, manifest = artifact
+            frame, _ = read_ordinary_observations(
+                path.parent,
+                settings=self.settings,
+                runs_root=production_runs_root(self.settings.paths.paper_trading),
+            )
             required = {
                 "qualification_run_id",
                 "qualification_only",
@@ -934,11 +930,6 @@ class OperationalQualificationService:
                 & frame["label_status"].astype(str).eq("available")
                 & pd.to_numeric(frame["future_excess_ret"], errors="coerce").notna()
             ]
-            if selected.empty:
-                continue
-            validate_source_manifest(manifest, path.parent.name)
-            timing.audit(frame, manifest)
-            selected = timing.eligible(selected)
             if selected.empty:
                 continue
             dates.update(selected["signal_date"].astype(str))

@@ -251,6 +251,11 @@ production_model:
 production:
   timezone: Asia/Shanghai
   market_data_ready_time: "18:30"
+  # Observation only: exact approved reviews for 20260828, 20261028 and 20261214.
+  shadow_observation_qualifications:
+    - "shadow_publication_qualification_b2fbce0501fdf65f3fcbd647:a4cabe90529c3f352fccd1b0325316da6a5943e26a7c7f20402ed641c2c56cec"
+    - "shadow_publication_qualification_bb186f4e10a594b3235c1add:52cd105a35b2ace0c0c13bf84359c1a146e7bce6c7ca6aa39c3755f90aa6fe91"
+    - "shadow_publication_qualification_e759ad69820a3ea7aaba72d0:001c2e984b02cf28429eb11b2ec27e0a4ac15a7684383113ba0226b8b4fced10"
   scheduler:
     enabled: true
     skip_if_already_successful: true

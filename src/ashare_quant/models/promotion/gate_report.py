@@ -29,10 +29,15 @@ def publish_gate_result(
     output_dir = reports_root / "promotion_gate" / result.request_id
     existing = read_gate_result(output_dir)
     if existing is not None:
-        _, manifest = existing
+        previous, manifest = existing
         if manifest.gate_identity != gate_identity:
             raise DataValidationError(
                 "promotion gate output has a different immutable evaluation identity"
+            )
+        # New observation restrictions can invalidate unchanged request-bound files.
+        if previous.status != result.status or previous.checks != result.checks:
+            raise DataValidationError(
+                "current promotion checks differ from the stored immutable evaluation"
             )
         return output_dir, True
     if output_dir.exists():

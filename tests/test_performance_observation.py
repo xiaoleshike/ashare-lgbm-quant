@@ -525,12 +525,13 @@ def _json(path: Path) -> dict[str, Any]:
 
 
 def automatic_observation_fixture(tmp_path, monkeypatch):
-    from tests.test_labels import label_fixture_inputs
+    from tests.test_labels import observation_label_inputs
 
     from ashare_quant.config.settings import AppSettings
 
     service, sessions, shadow = observation_fixture(tmp_path, monkeypatch)
-    for name, frame in label_fixture_inputs().items():
+    inputs = observation_label_inputs()
+    for name, frame in inputs.items():
         if name == "trade_cal":
             continue
         root = (
