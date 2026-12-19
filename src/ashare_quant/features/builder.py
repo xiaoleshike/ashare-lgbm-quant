@@ -10,6 +10,7 @@ import pandas as pd
 
 from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.datasets import get_dataset_spec
+from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.security_identity import (
     SecurityIdentityResolver,
     canonicalize_security_datasets,
@@ -19,7 +20,7 @@ from ashare_quant.features.fundamentals import (
     FINANCIAL_SOURCE_SCHEMA,
     build_fundamental_features,
 )
-from ashare_quant.features.market import build_market_features
+from ashare_quant.features.market import build_market_features, open_trade_dates
 from ashare_quant.features.registry import FEATURE_REGISTRY, FeatureSpec
 from ashare_quant.features.storage import FeatureStore
 from ashare_quant.universe import UniverseStore
@@ -138,6 +139,37 @@ def project_financial_source(frame: DataFrame, dataset_name: str) -> DataFrame:
     return frame.loc[:, [column for column in frame.columns if column in schema]].copy()
 
 
+def _require_universe_sessions(
+    universe: DataFrame, calendar: DataFrame, settings: AppSettings, start: str, end: str
+) -> None:
+    """A missing whole market day would shorten every grouped rolling window."""
+    dates = [day for day in open_trade_dates(calendar) if day <= end]
+    first = next((idx for idx, day in enumerate(dates) if day >= start), None)
+    if first is None:
+        return
+    available = (
+        set(universe["trade_date"].dropna().astype(str).unique())
+        if "trade_date" in universe
+        else set()
+    )
+    # A W-day residual volatility uses W rolling betas, each consuming W
+    # returns. The union needs 2W closes, including the current session.
+    spec = settings.features
+    lookback = max(
+        1 + max((*spec.return_windows, *spec.short_windows, *spec.medium_windows), default=0),
+        2 * max(spec.long_windows, default=0),
+    )
+    # Preserve a genuine cold start. No session after coverage starts may
+    # disappear inside an active window, including the requested output.
+    covered = next((idx for idx, day in enumerate(dates) if day in available), first)
+    begin = max(min(covered, first), first - lookback + 1)
+    missing = [day for day in dates[begin:] if day not in available]
+    if missing:
+        raise DataValidationError(
+            f"missing Universe sessions in feature window: {len(missing)} days, first={missing[0]}"
+        )
+
+
 def build_feature_frame(
     inputs: dict[str, DataFrame],
     settings: AppSettings,
@@ -147,6 +179,7 @@ def build_feature_frame(
     """Build a stable feature matrix for an inclusive trade-date range."""
 
     universe = inputs["universe"]
+    _require_universe_sessions(universe, inputs["trade_cal"], settings, start_date, end_date)
     market = build_market_features(
         daily=inputs["daily"],
         adj_factor=inputs["adj_factor"],

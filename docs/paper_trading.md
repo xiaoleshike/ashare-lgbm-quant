@@ -80,3 +80,30 @@ expose the equity date and whether it matches the requested report date. Missing
 Universe or limit rows deny execution; a missing limit is not evidence of an
 unrestricted trading session. Existing account fees and historical ledgers are
 not migrated by this change.
+
+## Chronological writes and missed sessions
+
+Both direct commands and the daily pipeline check all configured accounts before
+execution or rebalance. The date must be open on the configured exchange.
+Missing, duplicate or invalid calendar rows cannot postpone a due order.
+A partially completed multi-account open requires the original price and
+configuration fingerprints for the completed accounts, too. A new
+write cannot precede a later session, order or ledger row. A repeated command
+must match the frozen targets or the execution receipt for the orders due at
+that open. A partial session is recoverable only for its original date and inputs.
+
+Before advancing, reconcile the last settled open with its preceding signal and
+check for skipped orders through the new open. Each due order needs exactly one
+receipt, including no-ops and rejections. Partial portfolio coverage blocks the
+next execution. When there are no orders in any account, marking positions is
+still allowed. A missing signal cannot be inferred from a day without orders.
+These checks protect new writes. They do not certify older account history.
+
+If a signal first appears after its scheduled open, preserve its actual creation
+evidence and the original execution commit. The deterministic order timestamp
+alone does not prove availability at the open. Never execute missed orders at a
+later open or insert receipts into a closed session. Audit the entire history on
+an isolated, hash-verified copy captured under the configured production lock.
+For each date compare changes in cash and shares with confirmed trades, reconcile
+costs, marks and equity, and distinguish hypothetical fills from original receipts.
+An isolated replay cannot replace the published ledgers or qualify a model.

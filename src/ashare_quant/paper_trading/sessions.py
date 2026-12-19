@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pandas as pd
+
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.paper_trading.storage import payload_sha256, read_ledger
 
@@ -19,19 +21,27 @@ def _load_json(path: Path, description: str) -> dict[str, object]:
     return value
 
 
+def _ledgers(root: Path) -> dict[str, pd.DataFrame]:
+    return {
+        name: read_ledger(root / f"{name}.parquet")
+        for name in ("positions", "equity_curve", "trades")
+    }
+
+
+def _row_hash(rows: pd.DataFrame) -> str:
+    return payload_sha256(json.loads(rows.to_json(orient="records", double_precision=15)))
+
+
 def session_hashes(root: Path, run_id: str) -> dict[str, str]:
-    hashes = {}
-    for name in ("positions", "equity_curve", "trades"):
-        frame = read_ledger(root / f"{name}.parquet")
-        rows = frame.loc[frame["run_id"].eq(run_id)] if not frame.empty else frame
-        hashes[name] = payload_sha256(
-            json.loads(rows.to_json(orient="records", double_precision=15))
-        )
-    return hashes
+    return {
+        name: _row_hash(frame.loc[frame["run_id"].eq(run_id)] if not frame.empty else frame)
+        for name, frame in _ledgers(root).items()
+    }
 
 
 def validate_account_history(root: Path, cutoff: str) -> None:
-    committed_runs: set[str] = set()
+    """Check all preceding receipts against a single read of each locked ledger."""
+    commits: dict[str, object] = {}
     for session in (root / "sessions").glob("*"):
         if not session.is_dir() or session.name >= cutoff:
             continue
@@ -44,15 +54,26 @@ def validate_account_history(root: Path, cutoff: str) -> None:
             raise DataValidationError(f"uncommitted paper session: {intent['as_of']}")
         commit = _load_json(commit_path, "paper commit")
         run_id = str(intent["run_id"])
-        if any(commit.get(key) != value for key, value in intent.items()) or (
-            commit.get("ledger_hashes") != session_hashes(root, run_id)
-        ):
+        if run_id in commits or any(commit.get(key) != value for key, value in intent.items()):
             raise DataValidationError("paper committed ledger content mismatch")
-        committed_runs.add(run_id)
-    trades = read_ledger(root / "trades.parquet")
+        commits[run_id] = commit.get("ledger_hashes")
+    ledgers = _ledgers(root)
+    committed_runs = set(commits)
+    if commits:
+        empty = payload_sha256([])
+        actual = {run: dict.fromkeys(ledgers, empty) for run in commits}
+        for name, frame in ledgers.items():
+            if frame.empty:
+                continue
+            selected = frame.loc[frame["run_id"].isin(committed_runs)]
+            for key, rows in selected.groupby("run_id", sort=False, observed=True):
+                actual[str(key)][name] = _row_hash(rows)
+        if commits != actual:
+            raise DataValidationError("paper committed ledger content mismatch")
+    trades = ledgers["trades"]
     legacy_runs = set(trades["run_id"].astype(str)) if not trades.empty else set()
     for name in ("positions", "equity_curve"):
-        frame = read_ledger(root / f"{name}.parquet")
+        frame = ledgers[name]
         if frame.empty:
             continue
         runs = set(frame.loc[frame["as_of"].astype(str) < cutoff, "run_id"].astype(str))

@@ -1185,3 +1185,57 @@ def test_feature_builder_retains_previous_month_financial_publication(tmp_path):
     frame = builder.preview("20240520", "20240520").set_index("ts_code")
     assert frame.loc["000001.SZ", "debt_to_assets"] == pytest.approx(0.4)
     assert frame.loc["000001.SZ", "current_ratio"] == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("missing", [4, 5, 8])
+def test_builder_rejects_missing_whole_universe_sessions_before_write(missing):
+    inputs = feature_fixture_inputs(9)
+    dates = sorted(inputs["universe"].trade_date.unique())
+    universe = inputs["universe"]
+    store = FakeFeatureStore()
+    builder = FeatureBuilder(
+        FakeRawStore(inputs),
+        FakeUniverseStore(universe.loc[universe.trade_date.ne(dates[missing])]),
+        store,
+        load_settings("config/default.yaml"),
+    )
+    with pytest.raises(DataValidationError, match=f"missing Universe sessions.*{dates[missing]}"):
+        builder.build(dates[8], dates[8])
+    assert not store.frames
+
+
+def test_builder_respects_universe_start_closed_dates_and_partial_price_coverage():
+    inputs = feature_fixture_inputs(10)
+    dates = sorted(inputs["universe"].trade_date.unique())
+    inputs["trade_cal"].loc[inputs["trade_cal"].cal_date.eq(dates[4]), "is_open"] = 0
+    universe = inputs["universe"]
+    universe = universe.loc[~universe.trade_date.isin(dates[:2] + [dates[4]])].copy()
+    universe.loc[universe.trade_date.eq(dates[6]), "in_model_universe"] = False
+    quotes = inputs["daily"]
+    inputs["daily"] = quotes.loc[~(quotes.trade_date.eq(dates[7]) & quotes.ts_code.eq("000001.SZ"))]
+    store = FakeFeatureStore()
+    builder = FeatureBuilder(
+        FakeRawStore(inputs),
+        FakeUniverseStore(universe),
+        store,
+        load_settings("config/default.yaml"),
+    )
+    builder.build(dates[8], dates[8])
+    result = store.frame().set_index("ts_code")
+    assert pd.isna(result.loc["000001.SZ", "ret_1d"])
+    assert pd.notna(result.loc["000002.SZ", "ret_1d"])
+
+
+def test_earlier_gap_outside_nested_feature_window_does_not_block_current_build():
+    inputs = feature_fixture_inputs(250)
+    dates = sorted(inputs["universe"].trade_date.unique())
+    universe = inputs["universe"]
+    builder = FeatureBuilder(
+        FakeRawStore(inputs),
+        FakeUniverseStore(universe.loc[universe.trade_date.ne(dates[9])]),
+        FakeFeatureStore(),
+        load_settings("config/default.yaml"),
+    )
+    assert not builder.preview(dates[-1], dates[-1]).empty
+    with pytest.raises(DataValidationError, match="missing Universe sessions"):
+        builder.preview(dates[-2], dates[-2])

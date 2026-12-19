@@ -23,7 +23,14 @@ records by the same `ts_code,end_date`; the ratio becomes available only after
 both components are available, using the later component availability date.
 
 Suspended or missing price rows are not forward-filled. Rolling windows use the
-current row and prior rows only.
+current row and prior rows only. Before calculating a batch, the builder checks
+that every required open session is represented in the Universe. An absent
+market-wide session would compress the rolling window even with valid prices.
+The check includes the requested dates and active history after coverage starts.
+A return window of W sessions needs W + 1 prices. The nested beta and residual
+volatility calculation needs 2W prices. A date with no eligible stocks still
+counts if its Universe rows exist. This check cannot establish the completeness
+of each individual security or the validity of its adjustment factors.
 
 ## Feature Families
 

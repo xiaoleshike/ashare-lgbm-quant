@@ -18,6 +18,7 @@ from ashare_quant.config.settings import AppSettings, PaperPortfolioSettings
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.registry import ModelRegistry
 from ashare_quant.orchestration.publication_access import dated_operation, require_paper_source
+from ashare_quant.paper_trading.chronology import execution_id, preflight, previous_sessions
 from ashare_quant.paper_trading.sessions import session_hashes, validate_account_history
 from ashare_quant.paper_trading.signals import PaperSignalProvider
 from ashare_quant.paper_trading.storage import append_ledger, payload_sha256, read_ledger
@@ -264,7 +265,7 @@ class PaperTradingService:
 
         if isinstance(self.signal_provider, PaperSignalProvider):
             require_paper_source(self.reports_root, as_of, production_summary_path)
-        self.init()
+        existing_orders = self._preflight(as_of, rebalance=True)
         summary = production_summary_path or (self.reports_root / as_of / "production_summary.json")
         execution_rule = "next_open"
         prepared: list[tuple[PaperPortfolioSettings, DataFrame]] = []
@@ -320,17 +321,7 @@ class PaperTradingService:
                     }
                 )
             frame = pd.DataFrame(rows, columns=ORDER_COLUMNS)
-            prepared.append((portfolio, frame))
-
-        total_written = 0
-        for portfolio, frame in prepared:
-            order_path = self._portfolio_root(portfolio.portfolio_id) / "orders.parquet"
-            existing = read_ledger(order_path)
-            same_date = (
-                existing.loc[existing["as_of"].astype(str).eq(as_of)]
-                if not existing.empty
-                else existing
-            )
+            same_date = existing_orders[portfolio.portfolio_id]
             if not same_date.empty:
                 if _same_order_semantics(same_date, frame):
                     continue
@@ -338,6 +329,12 @@ class PaperTradingService:
                     f"paper orders are already frozen with different targets: "
                     f"portfolio={portfolio.portfolio_id} as_of={as_of}"
                 )
+            prepared.append((portfolio, frame))
+
+        self.init()
+        total_written = 0
+        for portfolio, frame in prepared:
+            order_path = self._portfolio_root(portfolio.portfolio_id) / "orders.parquet"
             total_written += append_ledger(
                 order_path,
                 frame,
@@ -356,35 +353,37 @@ class PaperTradingService:
     def execute(self, as_of: str) -> PaperTradingExecutionResult:
         """Execute pending orders for exactly one authoritative trading-session open."""
 
+        plans = self._preflight(as_of, rebalance=False)
+        prices = self._execution_prices(as_of)
+        if plans:
+            # An interruption can leave an earlier account committed before the
+            # next intent exists. Bind the whole recovery to the original inputs.
+            for portfolio in self.settings.paper_trading.portfolios:
+                portfolio_id = portfolio.portfolio_id
+                pending = self._portfolio_root(portfolio_id) / "sessions" / as_of / "pending.json"
+                if not pending.exists():
+                    if portfolio_id not in plans:
+                        raise DataValidationError("missing paper session recovery identity")
+                    continue
+                intent = _load_json(pending, "paper session")
+                # Preflight already checked completed accounts against their receipts.
+                run_id = (
+                    execution_id(portfolio_id, as_of, plans[portfolio_id])
+                    if portfolio_id in plans
+                    else str(intent["run_id"])
+                )
+                if intent != self._session_intent(as_of, run_id, prices):
+                    raise DataValidationError("paper session recovery identity changed")
+
         self.init()
         total_trades = 0
         total_equity = 0
-        prices = self._execution_prices(as_of)
-        previous_session = self._previous_open_session(as_of)
         for portfolio in self.settings.paper_trading.portfolios:
-            root = self._portfolio_root(portfolio.portfolio_id)
-            orders = read_ledger(root / "orders.parquet")
-            validate_account_history(root, as_of)
-            if orders.empty:
-                orders = pd.DataFrame(columns=ORDER_COLUMNS)
-            due = orders.loc[
-                orders["execution_rule"].astype(str).eq("next_open")
-                & orders["as_of"].astype(str).eq(previous_session)
-            ].copy()
-            committed = root / "sessions" / as_of / "commit.json"
-            if committed.exists():
-                validate_account_history(root, _date_after(as_of))
+            if portfolio.portfolio_id not in plans:
                 continue
-            trades = read_ledger(root / "trades.parquet")
-            handled = set(trades["order_id"].astype(str)) if not trades.empty else set()
-            pending = root / "sessions" / as_of / "pending.json"
-            due_ids = set(due["order_id"].astype(str))
-            if not pending.exists() and due_ids & handled:
-                if due_ids <= handled:
-                    continue
-                raise DataValidationError(
-                    "partially confirmed legacy paper session requires recovery"
-                )
+            due = plans[portfolio.portfolio_id]
+            if due.empty:
+                due = pd.DataFrame(columns=ORDER_COLUMNS)
             written_trades, written_equity = self._execute_portfolio(portfolio, as_of, due, prices)
             total_trades += written_trades
             total_equity += written_equity
@@ -451,12 +450,7 @@ class PaperTradingService:
         positions = self._current_positions(portfolio.portfolio_id, as_of)
         cash = self._current_cash(portfolio.portfolio_id, as_of)
         source_hash = payload_sha256(sorted(set(due["source_signal_manifest_hash"].astype(str))))
-        run_id = (
-            "execute_"
-            + payload_sha256([portfolio.portfolio_id, as_of, sorted(due["order_id"].astype(str))])[
-                :20
-            ]
-        )
+        run_id = execution_id(portfolio.portfolio_id, as_of, due)
         open_value = sum(
             position.shares
             * (
@@ -610,18 +604,7 @@ class PaperTradingService:
             )
 
         session = root / "sessions" / as_of
-        intent = {
-            "schema_version": 1,
-            "as_of": as_of,
-            "run_id": run_id,
-            "input_hash": payload_sha256(
-                {
-                    code: [price.open, price.close, price.can_buy, price.can_sell]
-                    for code, price in sorted(prices.items())
-                }
-            ),
-            "config_hash": config_hash(self.config_path),
-        }
+        intent = self._session_intent(as_of, run_id, prices)
         pending_path = session / "pending.json"
         if pending_path.exists() and _load_json(pending_path, "paper session") != intent:
             raise DataValidationError("paper session recovery identity changed")
@@ -865,19 +848,30 @@ class PaperTradingService:
             )
         return prices
 
-    def _previous_open_session(self, as_of: str) -> str:
-        calendar = self.raw_root / "trade_cal" / "**" / "*.parquet"
-        query = f"""
-            SELECT MAX(CAST(cal_date AS VARCHAR))
-            FROM read_parquet('{calendar.as_posix()}', hive_partitioning=false)
-            WHERE CAST(is_open AS INTEGER)=1 AND CAST(cal_date AS VARCHAR)<?
-        """  # noqa: S608 -- configured local Parquet path
-        with duckdb.connect() as connection:
-            result = connection.execute(query, [as_of]).fetchone()
-        value = result[0] if result is not None else None
-        if value is None:
-            raise DataValidationError(f"no previous trading session exists before {as_of}")
-        return str(value)
+    def _preflight(self, as_of: str, *, rebalance: bool) -> dict[str, DataFrame]:
+        return preflight(
+            {
+                p.portfolio_id: self._portfolio_root(p.portfolio_id)
+                for p in self.settings.paper_trading.portfolios
+            },
+            as_of,
+            previous_sessions(self.raw_root, as_of, self.settings.data.calendar_exchange),
+            rebalance=rebalance,
+        )
+
+    def _session_intent(self, as_of: str, run_id: str, prices: dict[str, _Price]) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "as_of": as_of,
+            "run_id": run_id,
+            "input_hash": payload_sha256(
+                {
+                    code: [price.open, price.close, price.can_buy, price.can_sell]
+                    for code, price in sorted(prices.items())
+                }
+            ),
+            "config_hash": config_hash(self.config_path),
+        }
 
     def _current_positions(self, portfolio_id: str, before_or_on: str) -> dict[str, _Position]:
         validate_account_history(self._portfolio_root(portfolio_id), before_or_on)

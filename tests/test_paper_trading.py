@@ -514,7 +514,7 @@ def _write_market_fixture(tmp_path: Path) -> None:
     _write_dataset(
         tmp_path / "raw",
         "trade_cal",
-        pd.DataFrame({"cal_date": dates, "is_open": [1] * len(dates)}),
+        pd.DataFrame({"exchange": "SSE", "cal_date": dates, "is_open": [1] * len(dates)}),
     )
     daily_rows: list[dict[str, object]] = []
     limit_rows: list[dict[str, object]] = []
@@ -664,3 +664,253 @@ def test_missing_execution_constraint_never_fills(tmp_path, dataset, code):
     service.execute(ENTRY_DATE)
     trades = pd.read_parquet(tmp_path / "paper/alpha/trades.parquet")
     assert not trades.status.eq("filled").any()
+
+
+def _paper_bytes(root: Path) -> dict[Path, bytes]:
+    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def _two_accounts(tmp_path):
+    settings = _settings(
+        tmp_path,
+        portfolios=tuple(
+            PaperPortfolioSettings(portfolio_id=name, signal_type="model", model_id=name)
+            for name in ("alpha", "beta")
+        ),
+    )
+    _write_market_fixture(tmp_path)
+    service = _service(tmp_path, settings)
+    service.signal_provider = FixedSignals(
+        {
+            (name, day): [("000001.SZ", 0.9)]
+            for name in ("alpha", "beta")
+            for day in (SIGNAL_DATE, ENTRY_DATE)
+        }
+    )
+    return service
+
+
+def test_later_empty_execution_forbids_order_backfill_or_daily_replay(tmp_path, monkeypatch):
+    service = paper_fixture(tmp_path)
+    service.signal_provider = FixedSignals({("alpha", ENTRY_DATE): [("000001.SZ", 0.9)]})
+    monkeypatch.setattr(paper_service_module, "require_paper_source", lambda *args: None)
+    assert service.execute(NEXT_DATE).equity_rows_written == 1
+    original = _paper_bytes(service.paper_root)
+    for operation in (service.execute, service.rebalance, service.run_daily):
+        with pytest.raises(DataValidationError, match="cannot backdate"):
+            operation(ENTRY_DATE)
+        assert _paper_bytes(service.paper_root) == original
+    assert not (service.reports_root / "paper_trading_daily").exists()
+
+
+def test_unexecuted_order_cannot_be_skipped_or_used_for_same_day_execution(tmp_path):
+    service = paper_fixture(tmp_path)
+    service.signal_provider = FixedSignals({("alpha", ENTRY_DATE): [("000001.SZ", 0.9)]})
+    service.rebalance(ENTRY_DATE)
+    original = _paper_bytes(service.paper_root)
+    with pytest.raises(DataValidationError, match="same-day"):
+        service.execute(ENTRY_DATE)
+    with pytest.raises(DataValidationError, match="overdue"):
+        service.rebalance(NEXT_DATE)
+    with pytest.raises(DataValidationError, match="overdue"):
+        service.execute("20240105")
+    assert _paper_bytes(service.paper_root) == original
+    assert service.execute(NEXT_DATE).trades_written == 1
+    service.execute("20240105")
+    complete = _paper_bytes(service.paper_root)
+    assert service.rebalance(ENTRY_DATE).orders_written == 0
+    assert service.execute(NEXT_DATE).trades_written == 0
+    assert _paper_bytes(service.paper_root) == complete
+
+
+def test_late_orders_in_preexisting_ledger_cannot_hide_behind_empty_commit(tmp_path):
+    service = paper_fixture(tmp_path / "ledger")
+    service.execute(ENTRY_DATE)
+    # Simulate the former writer inserting yesterday's orders after the empty execution.
+    late = paper_fixture(tmp_path / "late")
+    late.signal_provider = FixedSignals({("alpha", SIGNAL_DATE): [("000001.SZ", 0.9)]})
+    late.rebalance(SIGNAL_DATE)
+    orders = Path("alpha/orders.parquet")
+    (service.paper_root / orders).write_bytes((late.paper_root / orders).read_bytes())
+    original = _paper_bytes(service.paper_root)
+    for day in (ENTRY_DATE, NEXT_DATE):
+        with pytest.raises(DataValidationError, match="receipts differ"):
+            service.execute(day)
+    assert _paper_bytes(service.paper_root) == original
+
+
+def test_cross_portfolio_partial_signal_requires_same_date_repair(tmp_path, monkeypatch):
+    service = _two_accounts(tmp_path)
+    append = paper_service_module.append_ledger
+
+    def injected(path, *args, **kwargs):
+        if path.parent.name == "beta" and path.name == "orders.parquet":
+            raise OSError("order publication interrupted")
+        return append(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(paper_service_module, "append_ledger", injected)
+        with pytest.raises(OSError, match="interrupted"):
+            service.rebalance(SIGNAL_DATE)
+    original = _paper_bytes(service.paper_root)
+    with pytest.raises(DataValidationError, match="incomplete paper signal"):
+        service.execute(ENTRY_DATE)
+    assert _paper_bytes(service.paper_root) == original
+    assert service.rebalance(SIGNAL_DATE).orders_written == 1
+    assert service.execute(ENTRY_DATE).trades_written == 2
+
+
+def test_backdate_checks_all_portfolios_before_first_append(tmp_path):
+    service = _two_accounts(tmp_path)
+    service.rebalance(ENTRY_DATE)
+    (service.paper_root / "alpha/orders.parquet").unlink()
+    before = _paper_bytes(service.paper_root)
+    with pytest.raises(DataValidationError, match="cannot backdate"):
+        service.rebalance(SIGNAL_DATE)
+    assert _paper_bytes(service.paper_root) == before
+
+
+def test_rebalance_conflict_in_last_portfolio_prevents_partial_order_publication(tmp_path):
+    service = _two_accounts(tmp_path)
+    service.rebalance(SIGNAL_DATE)
+    (service.paper_root / "alpha/orders.parquet").unlink()
+    service.signal_provider.rankings["beta", SIGNAL_DATE] = [("000004.SZ", 0.5)]
+    before = _paper_bytes(service.paper_root)
+    with pytest.raises(DataValidationError, match="different targets"):
+        service.rebalance(SIGNAL_DATE)
+    assert _paper_bytes(service.paper_root) == before
+
+
+def test_daily_retries_rebalance_without_reexecuting_a_settled_open(tmp_path, monkeypatch):
+    service = paper_fixture(tmp_path)
+    service.signal_provider = FixedSignals({("alpha", SIGNAL_DATE): [("000001.SZ", 0.9)]})
+    service.rebalance(SIGNAL_DATE)
+    monkeypatch.setattr(paper_service_module, "require_paper_source", lambda *args: None)
+    with pytest.raises(KeyError):
+        service.run_daily(ENTRY_DATE)
+    commit = service.paper_root / "alpha/sessions" / ENTRY_DATE / "commit.json"
+    first = commit.read_bytes()
+    service.signal_provider.rankings["alpha", ENTRY_DATE] = [("000004.SZ", 0.8)]
+    result = service.run_daily(ENTRY_DATE)
+    assert result.execution.trades_written == result.execution.equity_rows_written == 0
+    assert result.rebalance.orders_written == 2
+    assert commit.read_bytes() == first
+
+
+def test_non_session_never_settles_due_orders(tmp_path):
+    service = paper_fixture(tmp_path)
+    service.signal_provider = FixedSignals({("alpha", SIGNAL_DATE): [("000001.SZ", 0.9)]})
+    service.rebalance(SIGNAL_DATE)
+    before = _paper_bytes(service.paper_root)
+    path = _dataset_path(tmp_path / "raw", "trade_cal")
+    frame = pd.read_parquet(path)
+    frame.loc[frame.cal_date.eq(ENTRY_DATE), "is_open"] = 0
+    frame.to_parquet(path, index=False)
+    with pytest.raises(DataValidationError, match="not an open"):
+        service.execute(ENTRY_DATE)
+    assert _paper_bytes(service.paper_root) == before
+    assert service.execute(NEXT_DATE).trades_written == 1
+
+
+def test_matched_order_ids_do_not_hide_wrong_legacy_security_or_omitted_receipt(tmp_path):
+    service = paper_fixture(tmp_path, top_n=2)
+    service.signal_provider = FixedSignals(
+        {("alpha", SIGNAL_DATE): [("000001.SZ", 0.9), ("000002.SZ", 0.8)]}
+    )
+    service.rebalance(SIGNAL_DATE)
+    service.execute(ENTRY_DATE)
+    root = service.paper_root / "alpha"
+    (root / "sessions").rename(tmp_path / "removed_markers")
+    assert service.execute(ENTRY_DATE).trades_written == 0
+    trades = pd.read_parquet(root / "trades.parquet")
+    for changed in (trades.assign(ts_code="wrong"), trades.iloc[:1]):
+        changed.to_parquet(root / "trades.parquet", index=False)
+        before = _paper_bytes(root)
+        for day in (ENTRY_DATE, NEXT_DATE):
+            with pytest.raises(DataValidationError, match="receipts differ|partially confirmed"):
+                service.execute(day)
+        assert _paper_bytes(root) == before
+
+
+def test_cross_account_pending_identity_checked_before_new_executions(tmp_path):
+    service = _two_accounts(tmp_path)
+    service.rebalance(SIGNAL_DATE)
+    pending = service.paper_root / "beta/sessions" / ENTRY_DATE / "pending.json"
+    pending.parent.mkdir(parents=True)
+    pending.write_text(json.dumps({"run_id": "wrong", "as_of": ENTRY_DATE}))
+    before = _paper_bytes(service.paper_root)
+    with pytest.raises(DataValidationError, match="recovery identity changed"):
+        service.execute(ENTRY_DATE)
+    assert _paper_bytes(service.paper_root) == before
+
+
+@pytest.mark.parametrize("changed", ["prices", "config", "legacy"])
+def test_recovery_checks_already_committed_account_before_next_intent(
+    tmp_path, monkeypatch, changed
+):
+    service = _two_accounts(tmp_path)
+    service.rebalance(SIGNAL_DATE)
+    write = paper_service_module.atomic_write_json
+    beta = service.paper_root / "beta/sessions" / ENTRY_DATE / "pending.json"
+
+    def interrupt(path, *args, **kwargs):
+        if path == beta:
+            raise OSError("interrupted before second intent")
+        return write(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(paper_service_module, "atomic_write_json", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            service.execute(ENTRY_DATE)
+    alpha = service.paper_root / "alpha/sessions" / ENTRY_DATE
+    assert (alpha / "commit.json").exists() and not beta.exists()
+    daily = _dataset_path(service.raw_root, "daily")
+    prices = pd.read_parquet(daily)
+    config = service.config_path.read_bytes()
+    if changed == "prices":
+        modified = prices.copy()
+        modified.loc[modified.trade_date.eq(ENTRY_DATE), "open"] += 0.1
+        modified.to_parquet(daily, index=False)
+    elif changed == "config":
+        service.config_path.write_text("project_name: changed\n")
+    else:
+        alpha.rename(tmp_path / "removed_markers")
+
+    before = _paper_bytes(service.paper_root)
+    with pytest.raises(DataValidationError, match="recovery identity"):
+        service.execute(ENTRY_DATE)
+    assert _paper_bytes(service.paper_root) == before
+
+    if changed == "legacy":
+        (tmp_path / "removed_markers").rename(alpha)
+    service.config_path.write_bytes(config)
+    prices.to_parquet(daily, index=False)
+    recovered = service.execute(ENTRY_DATE)
+    assert recovered.equity_rows_written == recovered.trades_written == 1
+    complete = _paper_bytes(service.paper_root)
+    service.config_path.write_text("project_name: changed\n")
+    assert service.execute(ENTRY_DATE).trades_written == 0
+    assert _paper_bytes(service.paper_root) == complete
+
+
+@pytest.mark.parametrize("kind", ["missing", "duplicate", "invalid", "other_exchange"])
+def test_unverified_calendar_cannot_move_due_orders_to_later_open(tmp_path, kind):
+    service = paper_fixture(tmp_path)
+    service.signal_provider = FixedSignals({("alpha", SIGNAL_DATE): [("000001.SZ", 0.9)]})
+    service.rebalance(SIGNAL_DATE)
+    before = _paper_bytes(service.paper_root)
+    path = _dataset_path(tmp_path / "raw", "trade_cal")
+    frame = pd.read_parquet(path)
+    entry = frame.cal_date.eq(ENTRY_DATE)
+    if kind == "missing":
+        frame = frame.loc[~entry]
+    elif kind == "duplicate":
+        frame = pd.concat([frame, frame.loc[entry]])
+    elif kind == "invalid":
+        frame.loc[entry, "is_open"] = 2
+    else:
+        frame.loc[entry, "exchange"] = "SZSE"
+    frame.to_parquet(path, index=False)
+    with pytest.raises(DataValidationError, match="unverified paper session calendar"):
+        service.execute(NEXT_DATE)
+    assert _paper_bytes(service.paper_root) == before
