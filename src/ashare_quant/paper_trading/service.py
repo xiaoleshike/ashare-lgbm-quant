@@ -786,7 +786,9 @@ class PaperTradingService:
                     "as_of": as_of,
                     "portfolio_id": portfolio_id,
                     "cash": cash,
-                    "holdings_value": holdings,
+                    # Empty sum() is an int. A later purchase would promote the
+                    # entire column and change the JSON hash of the empty open.
+                    "holdings_value": float(holdings),
                     "equity": equity,
                     "nav": equity / self.settings.paper_trading.initial_cash,
                     "daily_return": equity / previous - 1.0 if previous > 0 else 0.0,

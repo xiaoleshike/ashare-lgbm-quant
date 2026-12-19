@@ -186,6 +186,10 @@ def preflight(
             plans[portfolio_id] = today
             writes |= today.empty
         elif not settled:
+            if not equity.empty and pd.api.types.is_integer_dtype(equity["holdings_value"]):
+                raise DataValidationError(
+                    f"integer paper holdings ledger requires offline migration: {portfolio_id}"
+                )
             if not today.empty:
                 raise DataValidationError("cannot execute after same-day paper orders were frozen")
             plans[portfolio_id] = due

@@ -914,3 +914,39 @@ def test_unverified_calendar_cannot_move_due_orders_to_later_open(tmp_path, kind
     with pytest.raises(DataValidationError, match="unverified paper session calendar"):
         service.execute(NEXT_DATE)
     assert _paper_bytes(service.paper_root) == before
+
+
+def test_empty_open_then_first_purchase_preserves_first_commit(tmp_path):
+    service = paper_fixture(tmp_path)
+    service.signal_provider = FixedSignals({("alpha", ENTRY_DATE): [("000001.SZ", 0.9)]})
+    assert service.execute(ENTRY_DATE).trades_written == 0
+    root = service.paper_root / "alpha"
+    commit = root / "sessions" / ENTRY_DATE / "commit.json"
+    original = commit.read_bytes()
+    assert service.rebalance(ENTRY_DATE).orders_written == 1
+    assert service.execute(NEXT_DATE).trades_written == 1
+    assert service.execute(NEXT_DATE).equity_rows_written == 0
+    service.report(NEXT_DATE)
+    assert commit.read_bytes() == original
+    equity = pd.read_parquet(root / "equity_curve.parquet")
+    assert equity.holdings_value.iloc[0] == 0 and equity.holdings_value.iloc[1] > 0
+    assert equity.nav.iloc[0] == 1
+
+
+def test_integer_open_from_old_writer_blocks_append_before_any_writes(tmp_path, monkeypatch):
+    service = paper_fixture(tmp_path)
+    service.signal_provider = FixedSignals({("alpha", ENTRY_DATE): [("000001.SZ", 0.9)]})
+    build_equity = service._equity_row
+    with monkeypatch.context() as old_writer:
+        old_writer.setattr(
+            service,
+            "_equity_row",
+            lambda *args, **kwargs: build_equity(*args, **kwargs).astype({"holdings_value": int}),
+        )
+        service.execute(ENTRY_DATE)
+    assert service.execute(ENTRY_DATE).equity_rows_written == 0
+    service.rebalance(ENTRY_DATE)
+    before = _paper_bytes(service.paper_root)
+    with pytest.raises(DataValidationError, match="integer paper holdings ledger"):
+        service.execute(NEXT_DATE)
+    assert _paper_bytes(service.paper_root) == before

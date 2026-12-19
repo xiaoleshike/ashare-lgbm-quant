@@ -107,3 +107,15 @@ an isolated, hash-verified copy captured under the configured production lock.
 For each date compare changes in cash and shares with confirmed trades, reconcile
 costs, marks and equity, and distinguish hypothetical fills from original receipts.
 An isolated replay cannot replace the published ledgers or qualify a model.
+
+### Opening a fresh account
+
+Use a separate, approved account generation and preserve the prior ledgers and
+outstanding orders. Mark the initial cash-only open before creating its first
+targets. Confirm each account has a committed equity row, no holdings and a
+current valuation. The first purchases must occur at the next governed open.
+The writer stores holdings value as a float even on a cash-only day. Otherwise
+the first purchase can change an earlier zero from integer to floating point
+during Parquet append, invalidating its original receipt. Existing integer-only
+equity ledgers remain readable. Advancing them requires separate offline
+migration review. Never rewrite their historical commit hashes.
