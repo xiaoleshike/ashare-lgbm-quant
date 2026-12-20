@@ -1239,3 +1239,27 @@ def test_earlier_gap_outside_nested_feature_window_does_not_block_current_build(
     assert not builder.preview(dates[-1], dates[-1]).empty
     with pytest.raises(DataValidationError, match="missing Universe sessions"):
         builder.preview(dates[-2], dates[-2])
+
+
+def test_adjustment_rebuild_keeps_the_archived_financial_subset_and_cutoff():
+    from ashare_quant.features.rebuild import ARCHIVED_FINANCIALS, rebuild_market_day
+
+    s = load_settings("config/default.yaml")
+    data = feature_fixture_inputs()
+    day = "20240520"
+    original = build_feature_frame(data, s, day, day)
+    old = original[["trade_date", "ts_code", *ARCHIVED_FINANCIALS]].copy()
+    old["current_ratio"] = [0.3, float("nan"), 5.8]
+    rebuilt = rebuild_market_day(s, day, data, old)
+    pd.testing.assert_frame_equal(rebuilt, original.assign(current_ratio=old.current_ratio))
+    for ds, col in [("daily", "close"), ("adj_factor", "adj_factor")]:
+        data[ds].loc[data[ds].trade_date > day, col] *= 3
+    pd.testing.assert_frame_equal(rebuild_market_day(s, day, data, old), rebuilt, check_exact=True)
+    for bad in [
+        old.iloc[1:],
+        old.iloc[:0],
+        pd.concat([old, old.iloc[:1]]),
+        old.drop(columns="current_ratio"),
+    ]:
+        with pytest.raises(DataValidationError, match="rebuild"):
+            rebuild_market_day(s, day, data, bad)

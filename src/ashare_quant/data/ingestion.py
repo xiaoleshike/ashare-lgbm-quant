@@ -21,7 +21,7 @@ from ashare_quant.data.exceptions import (
 )
 from ashare_quant.data.share_float_observations import capture_observations, merge_observations
 from ashare_quant.data.storage import ParquetDataStore
-from ashare_quant.data.tushare_client import TushareClient, TushareClientConfig
+from ashare_quant.data.tushare_client import TushareApiFactory, TushareClient, TushareClientConfig
 
 LOGGER = logging.getLogger(__name__)
 MAX_ANNOUNCEMENT_PAGES = 100
@@ -76,10 +76,15 @@ class DataIngestionService:
         settings: AppSettings,
         store: ParquetDataStore | None = None,
         client: TushareClient | None = None,
+        *,
+        api_factory: TushareApiFactory | None = None,
     ) -> None:
+        if client is not None and api_factory is not None:
+            raise ValueError("cannot provide both client and API factory")
         self._settings = settings
         self._store = store or ParquetDataStore(settings.paths.parquet_store)
         self._client = client
+        self._api_factory = api_factory
 
     @property
     def store(self) -> ParquetDataStore:
@@ -986,6 +991,7 @@ class DataIngestionService:
         if self._client is None:
             self._client = TushareClient(
                 token=self._settings.tushare_token,
+                api_factory=self._api_factory,
                 config=TushareClientConfig(
                     retry_attempts=self._settings.data.retry_attempts,
                     rate_limit_per_minute=self._settings.data.rate_limit_per_minute,

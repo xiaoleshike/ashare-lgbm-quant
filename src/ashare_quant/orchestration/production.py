@@ -343,6 +343,11 @@ class ProductionDailyStageExecutor:
             source_fingerprints=sources,
             extra={
                 "feature_count": feature_count,
+                **(
+                    {"feature_adjustment": result.adjustment}
+                    if result.adjustment is not None
+                    else {}
+                ),
                 **SecurityIdentityResolver.from_path(
                     self.settings.security_identity.mapping_path
                 ).provenance(),

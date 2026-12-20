@@ -33,6 +33,9 @@ class TushareApiProtocol(Protocol):
         """Return a callable endpoint from the official client."""
 
 
+type TushareApiFactory = Callable[[str], TushareApiProtocol]
+
+
 @dataclass(slots=True)
 class RequestStats:
     """Collect request counters for diagnostics and status output."""
@@ -88,6 +91,8 @@ class TushareClient:
         token: SecretStr | str | None,
         config: TushareClientConfig,
         api: TushareApiProtocol | None = None,
+        *,
+        api_factory: TushareApiFactory | None = None,
     ) -> None:
         if token is None:
             raise TushareTokenError("TUSHARE_TOKEN is required for data ingestion commands")
@@ -95,7 +100,12 @@ class TushareClient:
         if not token_value:
             raise TushareTokenError("TUSHARE_TOKEN is empty")
 
-        self._api = api or cast(TushareApiProtocol, ts.pro_api(token_value))
+        if api_factory is not None:
+            if api is not None:
+                raise ValueError("cannot provide both API and API factory")
+            self._api = api_factory(token_value)
+        else:
+            self._api = api or cast(TushareApiProtocol, ts.pro_api(token_value))
         self._config = config
         self._rate_limiter = RateLimiter(
             requests_per_minute=config.rate_limit_per_minute,

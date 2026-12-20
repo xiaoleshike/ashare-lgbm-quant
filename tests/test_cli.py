@@ -303,11 +303,15 @@ def test_gap_status_distinguishes_repairable_and_pre_inception_dates(capsys) -> 
 def test_universe_build_cli_with_fixture_raw_store(tmp_path, monkeypatch, capsys) -> None:
     import pandas as pd
 
+    from ashare_quant.config import load_settings
     from ashare_quant.data.datasets import get_dataset_spec
     from ashare_quant.data.storage import ParquetDataStore
     from test_universe import fixture_inputs
 
     monkeypatch.setenv("TUSHARE_TOKEN", "hidden-token")
+    settings = load_settings("config/default.yaml")
+    settings.paths.runs = tmp_path / "runs"
+    monkeypatch.setattr("ashare_quant.cli.load_settings", lambda _: settings)
     raw_root = tmp_path / "raw"
     output_root = tmp_path / "processed"
     raw_store = ParquetDataStore(raw_root)
@@ -345,11 +349,15 @@ def test_universe_incremental_manifest_describes_complete_canonical_store(
 ) -> None:
     import json
 
+    from ashare_quant.config import load_settings
     from ashare_quant.data.datasets import get_dataset_spec
     from ashare_quant.data.storage import ParquetDataStore
     from test_universe import fixture_inputs
 
     monkeypatch.setenv("TUSHARE_TOKEN", "hidden-token")
+    settings = load_settings("config/default.yaml")
+    settings.paths.runs = tmp_path / "runs"
+    monkeypatch.setattr("ashare_quant.cli.load_settings", lambda _: settings)
     raw_root = tmp_path / "raw"
     output_root = tmp_path / "processed"
     raw_store = ParquetDataStore(raw_root)

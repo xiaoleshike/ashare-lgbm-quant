@@ -23,7 +23,7 @@ from ashare_quant.cli.announcements import add_announcement_parsers, run_announc
 from ashare_quant.cli.economic_events import add_economic_parsers, run_economic_command
 from ashare_quant.cli.economic_review import COMMANDS as ECONOMIC_REVIEW_COMMANDS
 from ashare_quant.cli.economic_review import add_review_parsers, run_review_command
-from ashare_quant.config import load_settings
+from ashare_quant.config import AppSettings, load_settings
 from ashare_quant.data.datasets import ALL_DATASETS, DEFAULT_DATASETS, get_dataset_spec
 from ashare_quant.data.exceptions import DataIngestionError, DataValidationError
 from ashare_quant.data.ingestion import DataIngestionService, GapReport, build_store
@@ -507,6 +507,8 @@ def add_labels_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPa
 def add_features_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Add point-in-time feature engineering commands."""
 
+    from ashare_quant.cli.feature_adjustment import add_adjustment_commands
+
     features_parser = subparsers.add_parser(
         "features", help="Build and inspect point-in-time feature matrices."
     )
@@ -521,6 +523,7 @@ def add_features_parser(subparsers: argparse._SubParsersAction[argparse.Argument
         help="Override the configured processed data root.",
     )
     features_subparsers = features_parser.add_subparsers(dest="features_command", required=True)
+    add_adjustment_commands(features_subparsers)
 
     build_parser = features_subparsers.add_parser("build", help="Build daily feature rows.")
     build_parser.add_argument("--start-date", required=True, help="Inclusive YYYYMMDD start date.")
@@ -1396,6 +1399,16 @@ def run_data_command(args: argparse.Namespace) -> int:
 
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
+    if args.data_command in {"init", "update"}:
+        return run_production_cli_command(
+            lambda: _run_data_command(args, settings),
+            lock_path=configured_production_lock_path(settings.paths.runs),
+            command=f"ashare-quant data {args.data_command}",
+        )
+    return _run_data_command(args, settings)
+
+
+def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
     if args.data_command in ANNOUNCEMENT_COMMANDS:
         try:
             return run_announcement_command(args)
@@ -1933,6 +1946,16 @@ def run_universe_command(args: argparse.Namespace) -> int:
 
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
+    if args.universe_command == "build":
+        return run_production_cli_command(
+            lambda: _run_universe_command(args, settings),
+            lock_path=configured_production_lock_path(settings.paths.runs),
+            command="ashare-quant universe build",
+        )
+    return _run_universe_command(args, settings)
+
+
+def _run_universe_command(args: argparse.Namespace, settings: AppSettings) -> int:
     raw_store = build_store(args.storage_root, settings)
     output_root = (
         settings.paths.processed_data if args.output_root is None else Path(args.output_root)
@@ -2120,6 +2143,20 @@ def run_features_command(args: argparse.Namespace) -> int:
 
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
+    if args.features_command in {"adjustment-release", "adjustment-check"}:
+        from ashare_quant.cli.feature_adjustment import run_adjustment_command
+
+        return run_adjustment_command(args, settings)
+    if args.features_command == "build":
+        return run_production_cli_command(
+            lambda: _run_features_command(args, settings),
+            lock_path=configured_production_lock_path(settings.paths.runs),
+            command="ashare-quant features build",
+        )
+    return _run_features_command(args, settings)
+
+
+def _run_features_command(args: argparse.Namespace, settings: AppSettings) -> int:
     raw_store = build_store(args.storage_root, settings)
     processed_root = (
         settings.paths.processed_data if args.processed_root is None else Path(args.processed_root)
@@ -2214,6 +2251,11 @@ def run_features_command(args: argparse.Namespace) -> int:
             source_fingerprints=source_fingerprints,
             extra={
                 "feature_count": canonical_feature_count,
+                **(
+                    {"feature_adjustment": result.adjustment}
+                    if result.adjustment is not None
+                    else {}
+                ),
                 **SecurityIdentityResolver.from_path(
                     settings.security_identity.mapping_path
                 ).provenance(),
@@ -3596,7 +3638,15 @@ def run_pipeline_command(args: argparse.Namespace) -> int:
         raise ValueError(f"Unsupported pipeline command: {args.pipeline_command}")
 
     def execute_stage(arguments: tuple[str, ...]) -> int:
-        return main(("--config", str(config_path), *arguments))
+        # The daily orchestrator already owns the configured lock. Keep its exact
+        # settings for every stage without recursively acquiring the same flock.
+        stage = build_parser().parse_args(("--config", str(config_path), *arguments))
+        handlers = {
+            "data": _run_data_command,
+            "universe": _run_universe_command,
+            "features": _run_features_command,
+        }
+        return handlers[stage.command](stage, settings)
 
     orchestrator = DailyPipelineOrchestrator(
         executor=execute_stage,

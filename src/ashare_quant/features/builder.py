@@ -16,6 +16,7 @@ from ashare_quant.data.security_identity import (
     canonicalize_security_datasets,
 )
 from ashare_quant.data.storage import ParquetDataStore
+from ashare_quant.features.adjustments import Release, active_release, apply_release, require
 from ashare_quant.features.fundamentals import (
     FINANCIAL_SOURCE_SCHEMA,
     build_fundamental_features,
@@ -24,6 +25,7 @@ from ashare_quant.features.market import build_market_features, open_trade_dates
 from ashare_quant.features.registry import FEATURE_REGISTRY, FeatureSpec
 from ashare_quant.features.storage import FeatureStore
 from ashare_quant.universe import UniverseStore
+from ashare_quant.utils.manifest import read_manifest
 
 type DataFrame = pd.DataFrame
 
@@ -42,6 +44,7 @@ class FeatureBuildResult:
     feature_count: int
     elapsed_seconds: float
     missing_value_stats: dict[str, float]
+    adjustment: dict[str, object] | None = None
 
 
 class FeatureBuilder:
@@ -72,8 +75,46 @@ class FeatureBuilder:
         observed_counts: dict[str, int] = {}
         changed_partitions: set[str] = set()
         feature_count = len(registered_feature_names(FEATURE_REGISTRY))
+        release = self._release()
+        proof = None
+        if release is not None:
+            require(start_date >= release.effective, "historical rebuild requires an isolated root")
+            previous = read_manifest(self._feature_store.dataset_dir)
+            require(
+                previous is not None or not any(self._feature_store.dataset_dir.rglob("*.parquet")),
+                "existing features lack a manifest",
+            )
+            inputs = self._load_inputs(start_date, end_date)
+            proof = apply_release(
+                release,
+                self._settings,
+                inputs,
+                feature_history_start(start_date),
+                start_date,
+                end_date,
+                previous=previous,
+                probe=True,
+            )
+            # Verify every requested session before writing the first month.
+            _require_universe_sessions(
+                inputs["universe"], inputs["trade_cal"], self._settings, start_date, end_date
+            )
         for chunk_start, chunk_end in month_date_ranges(start_date, end_date):
-            frame = self.preview(chunk_start, chunk_end)
+            if release is not None:
+                history = feature_history_start(chunk_start)
+                window = {
+                    name: frame.loc[
+                        frame["cal_date" if name == "trade_cal" else "trade_date"].between(
+                            history, chunk_end
+                        )
+                    ]
+                    if name not in _FINANCIAL_DATASETS
+                    else frame
+                    for name, frame in inputs.items()
+                }
+                frame = build_feature_frame(window, self._settings, chunk_start, chunk_end)
+            else:
+                frame = self.preview(chunk_start, chunk_end)
             rows_built += len(frame)
             if not frame.empty:
                 changed_partitions.update(frame["trade_date"].astype(str).str[:6].unique())
@@ -100,12 +141,42 @@ class FeatureBuilder:
             feature_count=feature_count,
             elapsed_seconds=elapsed,
             missing_value_stats=missing_stats,
+            adjustment=proof,
         )
+
+    def _release(self) -> Release | None:
+        if not isinstance(self._feature_store, FeatureStore):
+            return None
+        require(not self._feature_store.dataset_dir.is_symlink(), "redirected feature output")
+        release = active_release(self._feature_store.root)
+        if release is not None:
+            require(
+                self._raw_store.root.resolve() == self._settings.paths.parquet_store.resolve(),
+                "alternate raw root",
+            )
+            require(
+                self._universe_store.root.resolve() == self._feature_store.root.resolve(),
+                "alternate universe root",
+            )
+        return release
 
     def preview(self, start_date: str, end_date: str) -> DataFrame:
         """Build feature rows in memory without writing."""
 
         inputs = self._load_inputs(start_date, end_date)
+        release = self._release()
+        if release is not None and end_date >= release.effective:
+            require(start_date >= release.effective, "preview crosses a release boundary")
+            apply_release(
+                release,
+                self._settings,
+                inputs,
+                feature_history_start(start_date),
+                start_date,
+                end_date,
+                previous=read_manifest(self._feature_store.dataset_dir),
+                probe=False,
+            )
         return build_feature_frame(inputs, self._settings, start_date, end_date)
 
     def _load_inputs(self, start_date: str, end_date: str) -> dict[str, DataFrame]:

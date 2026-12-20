@@ -253,6 +253,7 @@ def test_cli_init_continues_after_ambiguous_day_with_visible_quality_warning(
             return observations().assign(ann_date=params["ann_date"])
 
     settings = load_settings("config/default.yaml")
+    settings.paths.runs = tmp_path / "runs"
     settings.paths.data_quality_logs = tmp_path / "logs"
     settings.data.run_baostock_post_ingestion_check = False
     monkeypatch.setattr(cli, "load_settings", lambda _: settings)

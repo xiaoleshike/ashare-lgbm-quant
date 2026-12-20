@@ -14,6 +14,7 @@ import pandas as pd
 
 from ashare_quant.config.settings import AppSettings, ProductionFreshnessSettings
 from ashare_quant.data.datasets import get_dataset_spec
+from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.ingestion import DataIngestionService
 from ashare_quant.data.storage import ParquetDataStore
 from ashare_quant.features.storage import FeatureStore
@@ -479,6 +480,13 @@ class FreshnessService:
         if manifest is None:
             failures.append(f"{artifact_name} manifest is missing")
             return {"exists": False, "current": False, "max_date": None}
+        if artifact_name == "features_daily":
+            from ashare_quant.features.adjustments import verify_feature_release
+
+            try:
+                verify_feature_release(self.feature_store.root, as_of, manifest)
+            except DataValidationError as error:
+                failures.append(f"features_daily adjustment verification failed: {error}")
         canonical = manifest.get("canonical_artifact")
         canonical_mapping = canonical if isinstance(canonical, dict) else {}
         max_date = canonical_mapping.get("max_date")
