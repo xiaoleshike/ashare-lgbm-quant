@@ -66,9 +66,10 @@ even when the command exits successfully.
 
 [Board quotes, dated constituents, rankings and limit pools](docs/data_ingestion.md#board-sources)
 require a bounded first download. Only seeded dated feeds participate in
-all-dataset updates. They are not daily scoring inputs. See the
-[Tushare roadmap and optional MCP assessment](docs/tushare_research_roadmap.md)
-before enabling another source. Batch ingestion does not require MCP.
+all-dataset updates. They are not daily scoring inputs. The 17 additional
+[research feeds](docs/data_ingestion.md#research-observations) require explicit
+selection even after seeding. See the [permission checks and local read-only
+MCP setup](docs/tushare_research_roadmap.md). Batch ingestion does not use MCP.
 
 ## Feature diagnostics
 

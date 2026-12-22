@@ -1,12 +1,12 @@
 # Tushare 增量数据与 MCP 研究路线图
 
-调研日期：2026-12-22。范围：本仓 A 股日频研究、可执行性诊断和本地人工复核。依据为仓库代码、目录名和公开文档；未读取实际行情、私有配置或凭证，未连接数据服务或核验账号权限。下文是建议，不授权采集、采购、外发、训练或交易。
+更新：2026-12-22。本仓 A 股日频研究、可执行性诊断和本地人工复核。初次调研仅查代码、目录名和公开文档；后续按操作员授权，对 17 个积分接口各做一次有界只读核验，MCP 仅远程握手与列工具。下文不授予进一步采集、采购、外发、训练或交易权限。
 
-**先做两张差异表：历史 ST 状态、财报预约与实际披露。** 先看能否发现现有流程漏掉的证券日、把修订放回正确的时间，再决定是否扩表。申万历史行业归属值得单独验证，但目前不能解禁行业特征。批量链继续用 SDK；本仓不需要 MCP 才能接入数据，暂不启用 MCP。
+**已接入原始数据，尚未引入模型。** 在板块基线 `7e1fd3f` 上增加 [17 项显式选择的研究源](data_ingestion.md#research-observations)，不改八个默认源、不随周全量自动采集。下一步先做两张差异表：历史 ST 状态、财报预约与实际披露。申万历史行业归属仍不能解禁行业特征。批量采集与本机临时查询走两条独立路径。
 
 ## 一、去重范围与实际缺口
 
-- 基线 `main@5038aae`。按[数据集注册表](../src/ashare_quant/data/datasets.py)的逻辑名、`endpoint`、`vip_endpoint` 对照[默认路径](../config/default.yaml) `data_on_sata/parquet/` 和 `data/parquet/` 的一级目录。核对时两份目录名集合均与该提交的 45 项一致。目录存在不证明是两份独立数据、全量、最新或已进入研究快照。并行板块改动不计入基线，实施前须重查工作树。
+- 调研基线 `main@5038aae`。按[数据集注册表](../src/ashare_quant/data/datasets.py)的逻辑名、`endpoint`、`vip_endpoint` 对照[默认路径](../config/default.yaml) `data_on_sata/parquet/` 和 `data/parquet/` 的一级目录。核对时两份目录名集合均与该提交的 45 项一致。目录存在不证明是两份独立数据、全量、最新或已进入研究快照。之后板块新增 14 项，本轮再增加 17 项，注册数不是已入库数。
 - 排除全部默认与可选项，包括日周月行情、日历、上市及更名、复权、停复牌、限价、指数日线、基金及期权基础表、六类财务表及 VIP 路径、股通、质押、解禁、回购、股东交易、龙虎榜、两融、资金流、金股、筹码、技术指标和宏观表。另排除已有专项入口的 [dividend](../src/ashare_quant/data/economic_event_sources.py) 和 [anns_d](../src/ashare_quant/data/terminal_announcement_sources.py)；专项探查不等于日常全量库。
 - 以下 16 项已包含在本轮[板块行情实现与审查](data_ingestion.md#board-sources)范围，不再计入新增候选。特别是 `concept`、`concept_detail` 已映射到 `ths_index`、`ths_member`。
 
@@ -69,9 +69,35 @@
 | P2 [report_rc · 卖方盈利预测](https://tushare.pro/document/2?doc_id=292) 2000 试用每日 10 次，正式 8000，3000 行 | 补月度金股没有的预测修订与分歧；先查覆盖偏差，不作目标价指令。 | 标称当日 21:15、次日 09:15 更新。显式取 `create_time`，区分研报日、预测期、供应商更新时间与本地可得。测同机构多期、跨页、次晨新增不进入前晚截面。 |
 | 暂缓 [stk_surv · 机构调研](https://tushare.pro/document/2?doc_id=275) 5000，400 行 | 仅定位后续公告，人员及正文不外发；优先级低于有明确公告字段的事件。 | `surv_date` 为活动日期，输出字段不足以证明披露时点。测活动后多日公告、重复参会者、分页缺失及补录；无当时可得证据不入历史截面。 |
 
+### 本账号单次探测结果
+
+通过[官方 HTTPS](https://tushare.pro/document/1?doc_id=130)在内存中核验，未执行回填或写入正式库。全部 HTTP 200、业务码 0；表内为返回行数，不是全历史总数。“+”指服务端报告还有数据，未请求下一页。非空 14 项；其余 3 项仅证实该次请求未被拒绝、表头可读。限额和权限可能变化，不能仅凭 8000 积分或 HTTP 状态推定可用性。
+
+| 批次 | 接口 | 本次取样（不代表 CLI 默认窗口） | 返回 | 复核重点 |
+|---|---|---|---:|---|
+| P0 | stock_st | trade_date=20250813 | 10+ | 类型和日期 |
+| P0 | st | pub_date=20260127 | 1 | imp_date=20260128，不混用 |
+| P0 | disclosure_date | ann_date=20251231 | 10+ | 指定 modify_date，样本中为空 |
+| P1 | fina_audit | 000001.SZ，2025 年 3 月 | 1 | 20250315 公告，20241231 报告期 |
+| P1 | index_classify | SW2021 / L1 | 31 | 尚未实测其余版本与层级 |
+| P1 | index_member_all | 000001.SZ，is_new=Y | 1 | 未实测 N 组 |
+| P1 | index_weight | 000300.SH，2025 年 3 月 | 300 | 截面日 20250331 |
+| P1 | bak_basic | trade_date=20250331 | 10+ | 历史代码、名称及上市日 |
+| P1 | stk_alert | trade_date=20260311 | 0 | 待验证非空 start_date |
+| P1 | stk_holdernumber | ann_date=20250430 | 10+ | 公告和统计截止分列 |
+| P2 | stk_shock | trade_date=20260416 | 10+ | 公告日及异常期间 |
+| P2 | stk_high_shock | trade_date=20260227 | 1 | 与一般异常分开 |
+| P2 | stk_seasoned | ann_date=20260910 | 0 | 待验证非空进程行 |
+| P2 | top10_floatholders | 000001.SZ，period=20250331 | 10 | ann_date=20250419 |
+| P2 | fund_portfolio | 110011.OF，period=20250331 | 0 | 待验证非空基金和持仓标识 |
+| P2 | block_trade | trade_date=20250331 | 10+ | 保留相同观察重数 |
+| P2 | report_rc | report_date=20220429 | 10+ | 显式取 create_time |
+
+未尝试单独开通的 `stk_premarket`、`stk_auction_o` 和暂缓的 `stk_surv`。此次没有通过 CLI 对真实源分页或落盘；权限探测与模拟响应通过 CLI、服务、存储、复读验证是两类不同的验收。需要对空样本另选有已知披露的公开日期或季度，先核对筛选参数，再申请小样本验证；不能据此填零或删除旧版。
+
 ## 三、从采集到下游的验收
 
-以下均为未来独立授权后的设计，非已实现功能。先用合成样例和临时根，不请求真实行情。
+已实现[研究源分片与版本记录](../src/ashare_quant/data/research_feeds.py)、[受限传输](../src/ashare_quant/data/research_transport.py)和落盘复读检查。对有数据的分片记录本地首次观察时刻；空响应不建版本，也不证明没有事件。以下涉及正式覆盖、完整发布历史、不可变快照、下游对账和模型应用的工作尚待单独验收。
 
 1. **复用现有链路。** [data init/update](../src/ashare_quant/cli/__init__.py) → [DataIngestionService](../src/ashare_quant/data/ingestion.py) → [TushareClient](../src/ashare_quant/data/tushare_client.py) → [ParquetDataStore](../src/ashare_quant/data/storage.py) → 校验、快照、指定读取器。默认关闭新源，显式限定证券、日期、字段和请求数，不改默认必需集。研究临时根隔离数据、日志和副作用，测试注入临时锁；改存储路径不解除真实写锁。
 2. **不把请求成功当成覆盖。** 先冻结请求分母，区分交易会话、自然日公告、报告期和月度截面。校验返回日期、代码、字段、单位和重复键。满上限须按文档允许的维度拆分或验证翻页终点，无法排除截断即停止。模拟权限不足不重试、限流退避、中途断页、空批、重跑及删除更正。空响应、无权、超时、确认无事件各自计数。见[客户端测试](../tests/test_tushare_client.py)、[分页与上限测试](../tests/test_extended_datasets.py)。
@@ -93,7 +119,7 @@
 
 [MCP 架构](https://modelcontextprotocol.io/docs/learn/architecture)和[工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)区分客户端、服务端、发现工具（`tools/list`）和调用工具（`tools/call`）。工具发现也会联网，不能把它当成本地静态检查。[Codex MCP 指南](https://developers.openai.com/codex/mcp/)说明客户端支持 STDIO 与 Streamable HTTP。与 Tushare 有公开依据的传输交集是后者；不由此推断仅 SSE 的地址能用。
 
-**公开资料未证实** Codex 有上架的 Tushare 官方连接器、自定义地址支持 Codex OAuth 或 Bearer 请求头、每个 SDK 接口都存在同名工具、工具可独立限权、分页及错误语义和 SDK 等价，或有独立配额、固定版本、留存期限及可审计的历史快照。本文未通过登录、发现或试调用补证，不能宣称已联通或能免费使用。
+**远程发现已验证，业务取数未验证。** 操作员授权的单次握手：initialize HTTP 200，协议 2025-06-18，initialized 202，tools/list 200，返回 300 项，无后续游标。没有调用远程业务工具。工具可见不等于有权限、免费、返回结构符合预期或与 SDK 分页等价。公开资料未证实自定义地址支持 Codex OAuth、独立限权或可审计的历史快照。
 
 | 决策维度 | [Python SDK](https://tushare.pro/document/1?doc_id=131) + 本仓批量链 | 远程 MCP |
 |---|---|---|
@@ -102,23 +128,25 @@
 | 复现与泄露面 | 按既有存储、来源冻结和读取器审计；SDK 本身也不能重构已覆盖历史 | 参数会到远端，结果可能进入模型上下文；工具描述、版本和结果可变，不自动具有仓库来源证明 |
 | 决策 | 保留为批量采集和正式研究入口 | 非必需；不作 SDK 失败时的兜底，不挂生产、精筛、定时任务、回测、Paper 或订单 |
 
-### 安全接入条件
+### 本地接入与权限边界
 
-1. **先核认证，当前停止在这里。** 553 的自定义 JSON 在 URL 查询串中带 Token，另一份[官方示例 463](https://tushare.pro/document/1?doc_id=463)的路径写法也不同。不要拼接、试探或把含密地址放进命令、配置、截图、日志及对话。委托操作员向官方确认无密地址、适用于该客户端的认证方式、权限、单一稳定出口和数据留存。不能确认就保持禁用，不绕过多 IP 限制。
-2. [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)要求其 OAuth 访问令牌使用授权头，不进入 URI 查询串；不能把供应商账号 Token 直接认作这种令牌。优先确认可撤销的只读 OAuth。仅在官方明确支持相应 Bearer 认证后，才考虑由隔离运行环境注入专用、最小权限凭证，Codex 只引用 `bearer_token_env_var` 变量名。它不会自动替换 URL 参数。若只能带密 URL，本仓不直连。
-3. **隔离客户端。** 经单独审批才在仓库外隔离用户环境考虑配置。Codex 原生配置是 TOML，不照搬供应商 JSON；禁用其他工具、仓库和生产文件访问，限制出站目的地。复核实际版本与管理员政策、工具白名单和逐次人工确认。若仅有任意接口名的通用查询工具，名称白名单不足以限制参数；不能强制端点、字段、日期、请求量和返回量时拒绝试点。
-4. **双向最小化。** 不发送选股列表、账户、持仓、文件、策略、令牌或未获准再分发的数据。检查模型端与供应商两侧保留条款。工具描述、正文、链接和错误均视为不可信数据，不跟随其指令、不自动转发。见 [OpenAI 远程 MCP 风险说明](https://developers.openai.com/api/docs/guides/tools-connectors-mcp/)。Responses API 的工具设置不是 Codex 的配置项，也不影响本仓原有精筛禁用工具的边界。
-5. **审计与退出。** 仅记录脱敏的审批编号、工具及 schema 摘要、许可参数、状态、行数、时间、成本和规范化结果摘要；不得记录原始 URL 查询串、授权头和含密错误。工具变化、越权、疑似泄密或未知费用时立即停止，禁用连接、撤销授权，必要时轮换凭证并复查日志；不得自动切换其他账号。
+仅在本机受信任项目中注册 [stdio 桥接](../scripts/tushare_mcp.py)。不是全局 Codex 服务，也不是生产代理。操作员已批准收紧并迁移供应商配置；项目内旧文件名与本机 `.codex/config.toml` 已忽略，不得提交。新机器按以下方式单独配置：
 
-以下仅展示 [Codex 配置字段](https://developers.openai.com/codex/config-reference/)及拒绝默认启用的意图。域名、工具名均为无效占位符，无认证配置，不是可运行的 Tushare 配置。不要写入本仓或据此发起连接。
+1. 用当前用户的专用目录 `~/.config/ashare-lgbm-quant/`（0700），在其中将官方原始单服务器 JSON 保存为 `tushare_mcp_server.json`（0600，普通文件、单链接）。不要放在仓库、命令参数、日志、环境快照或对话。桥仅接受官方 HTTPS 路径和单个认证参数，拒绝其他主机、重定向、环境代理及命令型配置。不会为批量采集自动提供凭据。
+2. 审查脚本，确认项目可信后，在本机项目的 `.codex/config.toml` 使用下面的[配置字段](https://developers.openai.com/codex/config-reference/)，把两处示例根换成该项目实际绝对路径。已有其他配置时合并，不覆盖。不要使用全局注册方式。
 
 ```toml
-[mcp_servers.tushare_review_placeholder]
-url = "https://example.invalid/REVIEWED_ENDPOINT"
-enabled = false
-enabled_tools = ["REVIEWED_READ_ONLY_TOOL"]
+[mcp_servers.tushare_research]
+command = "/absolute/project/.venv/bin/python"
+args = ["-I", "/absolute/project/scripts/tushare_mcp.py"]
+enabled_tools = ["trade_cal", "daily"]
 default_tools_approval_mode = "prompt"
+tool_timeout_sec = 60
 ```
+
+3. 在项目根运行 `codex mcp get tushare_research` 核对 stdio、两个工具及逐次提示，重启项目会话后检查工具。启动、本地握手和本地列工具只使用静态清单，不读凭据或联网。若审批策略未生效，不执行查询。禁用时在本机表中设置 `enabled = false`，重启客户端；怀疑泄密立即撤销或轮换凭据。
+4. 每次获准调用只发固定参数。上交所 `trade_cal` 取含休市日在内的连续 1–7 天、四列；`daily` 取一个沪深北代码的一天、七列。禁止传账户、候选池、持仓、订单、内部文件或研究策略。桥接用 Streamable HTTP 协商、列一次上游工具、比对指定工具输入 schema 摘要，随后至多发一次业务调用，不重试。拒绝未识别的响应、日历漏行、前序链断裂、额外字段和越界数据，不转发原始异常或上游指令。单日日线空数组不是停牌证明；日历首日前序仍需独立锚点。
+5. **剩余风险。** 官方 JSON 使用带 Token 的查询串，不是 [OAuth Bearer](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)。本地桥避免含密 URL 写入 Codex 配置，不能消除供应商侧日志风险，也不能替代主机用户隔离。不要开 HTTP 调试日志。真实查询必须逐次授权、与采集错峰、保持单一稳定出口，结果可能进入模型上下文。[远程工具风险](https://developers.openai.com/api/docs/guides/tools-connectors-mcp/)同样适用。不能接受该风险时禁用桥并等待受支持的只读授权方式。
 
 ### MCP 试点：一次日历缺口能否更快查清
 
@@ -131,4 +159,4 @@ default_tools_approval_mode = "prompt"
 | C：只读对照，再批 | 仅在明确允许两通道、已有权限且零新增费用时，预先批准一个政策允许的公开历史窗口。与生产错峰、同一稳定出口串行；SDK 和 MCP 各至多一次业务请求，禁止自动重试或扩窗。按 `exchange, cal_date` 对键，逐行比对 `is_open, pretrade_date`；固定日期格式、空值和排序后比摘要。 | 7 日键齐全且唯一、四列逐值相符、前序链与独立预审锚点一致、无额外调用和敏感外发才算技术通过。截断、差异或不可计量均停止，不回写日历或补洞。 |
 | D：是否保留 | 对同一组盲化合成故障，交叉安排 SDK 与工具两种操作，记录正确定位数、复核总用时（含审批、脱敏）、人工步骤及额外成本。 | 只有准确率不降、总用时和人工步骤均减少、无新增费用与安全例外才建议保留人工按需入口；否则维持 SDK。单次通过不授权常开。 |
 
-**本次止于文档。** 上述试点均未执行。下一步只建议审阅 ST 对账的合成证券日清单和预期差异，先确定“名称含退但无风险警示记录”应如何归类，再考虑离线实现。
+**进度：** 本地桥与[模拟测试](../tests/test_tushare_mcp.py)已经覆盖参数、日历缺口、异常响应、握手与工具变更；远程仅完成 B 的发现部分。A 的跨通道一致性与独立首日锚点、C 的真实业务查询及 D 的效率对照尚未验收。不要以目录可见替代业务成功。下一步先离线审阅 ST 差异表的合成证券日清单，MCP 对照单独申请。

@@ -135,6 +135,15 @@ class ParquetDataStore:
                 days.update(day for day in frame[column].unique() if start_date <= day <= end_date)
         return days
 
+    def observation_dates(self, spec: DatasetSpec, scope: str) -> tuple[str | None, str | None]:
+        """A different instrument's maximum must never advance this request."""
+        columns = ["source_date", "source_scope"]
+        files = sorted(self.dataset_dir(spec).glob("year=*/month=*/data.parquet"))
+        dates: set[str] = set()
+        for part in ParquetScan(files, spec, columns).frames(columns):
+            dates.update(part.loc[part.source_scope.eq(scope), "source_date"].unique())
+        return (min(dates), max(dates)) if dates else (None, None)
+
     def status(self, spec: DatasetSpec) -> DatasetStatus:
         """Return row, partition, and date coverage summary."""
 
@@ -314,7 +323,11 @@ class ParquetDataStore:
             merged = pd.concat([existing, frame], ignore_index=True)
         else:
             merged = frame.copy()
-        merged = merged.drop_duplicates(subset=list(spec.primary_key), keep="last")
+        # An identical re-fetch must not move a version's first observation time.
+        merged = merged.drop_duplicates(
+            subset=list(spec.primary_key),
+            keep="first" if spec.fetch_mode == "research_observations" else "last",
+        )
         sort_columns = [column for column in (*spec.primary_key, spec.date_column or "") if column]
         return merged.sort_values(sort_columns).reset_index(drop=True)
 

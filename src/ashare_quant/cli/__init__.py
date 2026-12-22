@@ -239,6 +239,10 @@ def add_data_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
 
     update_parser = data_subparsers.add_parser("update", help="Run daily incremental update.")
     add_dataset_args(update_parser)
+    for command in (init_parser, update_parser):
+        command.add_argument(
+            "--source-code", help="One exchange-qualified code for a scoped research feed."
+        )
     update_parser.add_argument("--end-date", default=None, help="Inclusive YYYYMMDD end date.")
     update_parser.add_argument(
         "--refresh-snapshots",
@@ -1909,10 +1913,16 @@ def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
     service = DataIngestionService(settings=settings, store=store)
     try:
         if args.data_command == "init":
-            download_results = service.init(dataset_names, args.start_date, args.end_date)
+            download_results = service.init(
+                dataset_names, args.start_date, args.end_date, source_code=args.source_code
+            )
         elif args.data_command == "update":
             download_results = service.update(
-                dataset_names, args.end_date, args.refresh_snapshots, args.repair_gaps
+                dataset_names,
+                args.end_date,
+                args.refresh_snapshots,
+                args.repair_gaps,
+                source_code=args.source_code,
             )
         else:
             raise ValueError(f"Unsupported data command: {args.data_command}")

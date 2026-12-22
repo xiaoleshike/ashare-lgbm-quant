@@ -339,8 +339,9 @@ starting a very large multi-domain download.
 disk; it takes precedence over `--dataset`. On `update`, a missing maximum ordinarily
 starts at `data.default_start_date` (20100101 in the checked-in config). The scheduled
 full-update inherits this behavior for specs without a bounded-init guard. The three
-margin additions and the fourteen dated board feeds below are guarded; older
-expensive optional feeds are not.
+margin additions and the fourteen dated board feeds below are guarded. The
+research observations require explicit selection even when seeded. Older
+expensive optional feeds are not guarded.
 `--end-date` is a ceiling,
 not a lookback limit. `cyq_chips` can fan out across every historical code and date
 split; finance permission fallback fans out per code; `share_float` iterates calendar
@@ -366,6 +367,8 @@ Currently configured extended datasets include:
   `dc_member`, `tdx_index`, `tdx_daily`, `tdx_member`, `ths_hot`, `dc_hot`,
   `limit_list_d`, `limit_list_ths`.
 - Macro data: `cn_gdp`, `cn_cpi`, `cn_ppi`, `cn_m`.
+- [Research observations](#research-observations): risk warnings, disclosures,
+  industry snapshots, index weights, holder reports and market events.
 
 Tushare permissions and fields vary by account and endpoint. Permission errors are
 reported per dataset and skipped safely. If Tushare changes endpoint fields, update
@@ -460,6 +463,85 @@ there is no cross-dataset atomic snapshot or independent historical proof.
 Although [ths_member](https://tushare.pro/document/2?doc_id=261) lists a date
 parameter, its description specifies latest membership. Verify historical
 semantics separately before relying on a dated request.
+
+### Research observations
+
+The [Tushare roadmap](tushare_research_roadmap.md) identifies 17 additional
+points-based sources. These are **explicit research downloads**, not new
+Universe, training, Paper, accounting or production inputs. Use an isolated
+root. Neither the default eight datasets nor the research snapshot dependency
+contract changed. Unlike the dated board feeds, these sources are skipped by
+`--all-datasets` and the weekly full download even after seeding. Validation
+can still inspect existing files. Select a dataset by name to fetch it.
+
+The usual environment-only `TUSHARE_TOKEN`, writer lock, data quality logs and
+optional post-ingestion checks still apply. The CLI does not read the MCP
+configuration. Research requests go through the existing Tushare client with
+an [HTTPS POST adapter](https://tushare.pro/document/1?doc_id=130) to the
+fixed provider origin, no redirects, an 8 MiB response bound and the configured
+retry and pacing policy. No credential or remote error text is a CLI parameter.
+
+| Dataset | Date passed to the provider | Scope |
+|---|---|---|
+| `stock_st`, `bak_basic` | `trade_date` | daily list; absence is not proof of non-ST status or delisting |
+| `st` | `pub_date` | not the effective date `imp_date` |
+| `disclosure_date`, `stk_holdernumber`, `stk_seasoned` | `ann_date` | latest disclosure, holder announcement or issue milestone, not report period; includes `modify_date` for disclosure plans |
+| `fina_audit` | one-day announcement interval | one stock via `--source-code`; output `end_date` remains the report period |
+| `index_classify` | Shanghai today only | SW2014 and SW2021, L1–L3; six responses checked as one batch |
+| `index_member_all` | Shanghai today only | one stock via `--source-code`, both Y and N; no historical version inferred from interval dates |
+| `index_weight` | one-day interval | one index via `--source-code`; sparse monthly observations, not every day. Check positive weights, sum 100 ± 1 percentage point and 300 constituents for CSI 300 |
+| `stk_alert` | `trade_date` | response `start_date` must match; expiry is not a verified release |
+| `stk_shock`, `stk_high_shock`, `block_trade` | `trade_date` | separate event feeds, no implicit deduplication of same-day reasons or trades |
+| `top10_floatholders`, `fund_portfolio` | one exact quarter end via `period` | one stock or fund via `--source-code`; fund `ts_code` is not the held `symbol`. Publication may be later than period end |
+| `report_rc` | `report_date` | request `create_time` explicitly, not proof of signal-time availability |
+
+**Window and updates.** Use both dates for init. Except snapshots and
+quarterly reports, query one calendar day at a time (including weekends;
+announcements need not fall on open days), at most 31 calendar days per
+dataset and 32 pages per subquery, before bounded transport retries. The page
+size is the smaller of the configured size and the feed cap. Overlap between
+pages, unexpected identities, truncation or missing promised pages block
+that slice before writing. A cold update skips. A seeded update starts two
+calendar days before the same scope's last stored date, not before its first
+date. For longer gaps use explicit bounded init chunks. Snapshots are refreshed
+for today only. For quarterly data set both init dates to the same quarter end;
+update requires that exact period via `--end-date` and never implies intermediate
+quarters. Request prior dates/periods explicitly to check for older revisions.
+
+**Reading results.** Native columns are retained. `source_date` is the request
+date, `source_scope` the requested code or `ALL`, `source_query` the ordered
+logical filters and sorted returned field names. A version hashes the request
+and sorted response values, including multiplicity, not row order or retrieval
+time. Key: `source_date,source_version,source_ordinal`. The first local
+`observed_at_utc` survives an identical replay. Revisions append distinct
+versions. A return to identical content reuses its first observation; this
+is not a full history of transitions. Never sum overlapping versions or use
+the first retrieval as evidence of earlier historical knowledge.
+`data validate` streams rows and checks query, count, ordinal continuity and
+response digest. This detects inconsistent stored rows but is not an
+independently signed or immutable source snapshot.
+
+An empty response leaves no invented event or zero position, does not
+withdraw prior rows, and does not seed an update. Inspect `empty_queries`,
+`skipped`, permission failures and returned dates individually. There is
+no guaranteed dense date grid: `gaps` is not defined and `--repair-gaps`
+does not reconstruct these feeds. A valid version is not a completeness
+certificate. Do not infer chronology from the lexicographic order of hashes.
+
+Example for an independently authorized pilot (not a scheduled job):
+
+```bash
+set -euo pipefail
+root=.local/observations-pilot/raw
+test ! -e "$root"
+cmd=(.venv/bin/ashare-quant --config config/default.yaml data --storage-root "$root")
+"${cmd[@]}" init --dataset stock_st --start-date 20250813 --end-date 20250813
+"${cmd[@]}" validate --dataset stock_st
+```
+
+After checking the result, the same CLI prefix supports e.g.
+`update --dataset stock_st --end-date 20250814` or a separate
+`init --dataset top10_floatholders --source-code 000001.SZ --start-date 20250331 --end-date 20250331`.
 
 ### Margin source contracts
 

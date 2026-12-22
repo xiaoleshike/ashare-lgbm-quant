@@ -22,6 +22,7 @@ from ashare_quant.data.bounded_scan import (
 )
 from ashare_quant.data.datasets import DATASET_SPECS, DatasetSpec, get_dataset_spec
 from ashare_quant.data.exceptions import DataValidationError
+from ashare_quant.data.research_feeds import verify_observations
 from ashare_quant.data.storage import ParquetDataStore
 
 LOGGER = logging.getLogger(__name__)
@@ -73,7 +74,9 @@ class DataValidator:
         return ParquetScan(
             sorted(self._store.dataset_dir(spec).glob("**/*.parquet")),
             spec,
-            None if spec.name == "share_float" else columns,
+            None
+            if spec.name == "share_float" or spec.fetch_mode == "research_observations"
+            else columns,
         )
 
     def validate_dataset(self, spec: DatasetSpec) -> ValidationResult:
@@ -102,6 +105,10 @@ class DataValidator:
         scan = self._scan(spec)
         if not scan.files:
             return self._absent(spec, empty=False)
+        if spec.fetch_mode == "research_observations":
+            if not verify_observations(spec.name, scan.frames()):
+                return self._absent(spec, empty=True)
+            return ValidationResult(spec.name, True, "valid")
         with validation_database() as connection:
             if spec.name == "share_float":
                 return self._share_float(spec, scan, connection)

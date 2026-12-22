@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
+from ashare_quant.data import research_feeds
+
 DatasetKind = Literal[
     "reference",
     "calendar",
@@ -36,6 +38,7 @@ FetchMode = Literal[
     "exchange_trade_date",
     "ths_members_snapshot",
     "board_day",
+    "research_observations",
 ]
 Partitioning = Literal["snapshot", "trade_month", "date_month"]
 
@@ -693,6 +696,20 @@ DATASET_SPECS: dict[str, DatasetSpec] = {
         partitioning="snapshot",
     ),
 }
+
+for _name, _feed in research_feeds.FEEDS.items():
+    DATASET_SPECS[_name] = DatasetSpec(
+        name=_name,
+        endpoint=_name,
+        kind="special",
+        fetch_mode="research_observations",
+        primary_key=research_feeds.KEY,
+        required_columns=(*research_feeds.META, *_feed.columns),
+        date_column="source_date",
+        partitioning="date_month",
+        requires_bounded_init=True,
+        response_row_limit=_feed.limit,
+    )
 
 DEFAULT_DATASETS: tuple[str, ...] = (
     "stock_basic",

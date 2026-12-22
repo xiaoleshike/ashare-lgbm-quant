@@ -13,6 +13,7 @@ htmlcov/
 # Local secrets and machine-specific deployment overrides.
 /.gpt_apikey
 /.tushare_mcp_server.json
+/.codex/config.toml
 /deploy/systemd/ashare-quant.env
 /deploy/systemd/*.local
 /config/local.yaml

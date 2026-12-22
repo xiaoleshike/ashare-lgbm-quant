@@ -12,8 +12,9 @@ from pathlib import Path
 import pandas as pd
 
 from ashare_quant.config import AppSettings
+from ashare_quant.data import research_feeds
 from ashare_quant.data.board_feeds import fetch_board_day
-from ashare_quant.data.datasets import DEFAULT_DATASETS, DatasetSpec, get_dataset_spec
+from ashare_quant.data.datasets import ALL_DATASETS, DEFAULT_DATASETS, DatasetSpec, get_dataset_spec
 from ashare_quant.data.exceptions import (
     DataValidationError,
     TushareNoDataError,
@@ -85,6 +86,7 @@ class DataIngestionService:
         self._settings = settings
         self._store = store or ParquetDataStore(settings.paths.parquet_store)
         self._client = client
+        self._research_client = client
         self._api_factory = api_factory
 
     @property
@@ -98,6 +100,8 @@ class DataIngestionService:
         dataset_names: tuple[str, ...] = DEFAULT_DATASETS,
         start_date: str | None = None,
         end_date: str | None = None,
+        *,
+        source_code: str | None = None,
     ) -> list[DownloadResult]:
         """Run full historical initialization for selected datasets."""
 
@@ -116,10 +120,21 @@ class DataIngestionService:
                 raise DataValidationError("start date exceeds end date")
         start = start_date or self._settings.data.default_start_date
         end = end_date or today_yyyymmdd()
-        ordered_names = self._with_calendar_first(dataset_names)
-        return [
-            self._download_dataset(get_dataset_spec(name), start, end) for name in ordered_names
-        ]
+        if dataset_names != ALL_DATASETS or source_code is not None:
+            research_feeds.check_scope(dataset_names, source_code)
+            for research_name in set(dataset_names).intersection(research_feeds.FEEDS):
+                research_feeds.check_window(research_name, start, end)
+        results = []
+        for name in self._with_calendar_first(dataset_names):
+            if name not in research_feeds.FEEDS:
+                results.append(self._download_dataset(get_dataset_spec(name), start, end))
+            elif dataset_names == ALL_DATASETS:
+                results.append(
+                    DownloadResult(name, skipped=True, message="requires explicit research dataset")
+                )
+            else:
+                results.append(self._download_research(name, start, end, source_code))
+        return results
 
     def update(
         self,
@@ -127,15 +142,24 @@ class DataIngestionService:
         end_date: str | None = None,
         refresh_snapshots: bool = False,
         repair_gaps: bool = False,
+        *,
+        source_code: str | None = None,
     ) -> list[DownloadResult]:
         """Run incremental update from local coverage where possible."""
 
         end = end_date or today_yyyymmdd()
+        if dataset_names != ALL_DATASETS or source_code is not None:
+            research_feeds.check_scope(dataset_names, source_code)
+            for research_name in set(dataset_names).intersection(research_feeds.FEEDS):
+                if not end_date and research_feeds.FEEDS[research_name].date_arg == "period":
+                    raise DataValidationError("quarterly updates require an explicit --end-date")
+                research_feeds.check_window(research_name, end, end)
         # Preflight before adding calendar dependencies; never implicitly seed these endpoints.
         seeds = {
             name: self._store.status(spec)
             for name in dataset_names
             if (spec := get_dataset_spec(name)).requires_bounded_init
+            and name not in research_feeds.FEEDS
         }
         unseeded = {name for name, seed in seeds.items() if seed.max_date is None}
         results = [
@@ -148,6 +172,16 @@ class DataIngestionService:
         active = tuple(name for name in dataset_names if name not in unseeded)
         for name in self._with_calendar_first(active):
             spec = get_dataset_spec(name)
+            if name in research_feeds.FEEDS:
+                if dataset_names == ALL_DATASETS:
+                    results.append(
+                        DownloadResult(
+                            name, skipped=True, message="requires explicit research dataset"
+                        )
+                    )
+                else:
+                    results.append(self._update_research(spec, end, source_code))
+                continue
             if spec.fetch_mode == "board_day":
                 results.extend(self._update_board(spec, seeds[name], end, repair_gaps))
                 continue
@@ -282,6 +316,46 @@ class DataIngestionService:
             return next_yyyymmdd(max_date)
         offset = min(spec.revision_lookback_open_days, len(lookback_dates))
         return lookback_dates[-offset]
+
+    def _update_research(self, spec: DatasetSpec, end: str, code: str | None) -> DownloadResult:
+        name = spec.name
+        research_feeds.checked_days(end, end)
+        first, last = self._store.observation_dates(spec, code or "ALL")
+        if first is None or last is None:
+            return DownloadResult(name, skipped=True, message="requires init for this scope")
+        if end < first:
+            return DownloadResult(name, skipped=True, message="before seed")
+        prior = datetime.strptime(min(last, end), "%Y%m%d") - timedelta(days=2)
+        start = (
+            end
+            if research_feeds.FEEDS[name].date_arg in {"", "period"}
+            else max(first, prior.strftime("%Y%m%d"))
+        )
+        return self._download_research(name, start, end, code)
+
+    def _download_research(
+        self, name: str, start: str, end: str, code: str | None
+    ) -> DownloadResult:
+        empty = written = 0
+        try:
+            for day in research_feeds.check_window(name, start, end):
+                frame = research_feeds.fetch_observations(
+                    self._get_research_client(),
+                    name,
+                    day,
+                    self._settings.data.tushare_page_size,
+                    code,
+                )
+                empty += int(frame.empty)
+                written += self._store.write(get_dataset_spec(name), frame)
+        except TusharePermissionError as error:
+            return DownloadResult(name, written, skipped=True, message=str(error))
+        return DownloadResult(
+            name,
+            written,
+            skipped=not written,
+            message=f"empty_queries={empty}; raw observations only",
+        )
 
     def _download_dataset(
         self, spec: DatasetSpec, start_date: str, end_date: str
@@ -1101,22 +1175,32 @@ class DataIngestionService:
 
     def _get_client(self) -> TushareClient:
         if self._client is None:
-            limits = dict(self._settings.data.endpoint_rate_limits_per_minute)
-            for endpoint in ("ths_member", "limit_list_d"):
-                limits[endpoint] = min(limits.get(endpoint, 200), 200)
-            self._client = TushareClient(
-                token=self._settings.tushare_token,
-                api_factory=self._api_factory,
-                config=TushareClientConfig(
-                    retry_attempts=self._settings.data.retry_attempts,
-                    rate_limit_per_minute=self._settings.data.rate_limit_per_minute,
-                    request_interval_seconds=self._settings.data.request_interval_seconds,
-                    backoff_base_seconds=self._settings.data.backoff_base_seconds,
-                    backoff_max_seconds=self._settings.data.backoff_max_seconds,
-                    endpoint_rate_limits_per_minute=limits,
-                ),
-            )
+            self._client = self._make_client(self._api_factory)
         return self._client
+
+    def _get_research_client(self) -> TushareClient:
+        if self._research_client is None:
+            from ashare_quant.data.research_transport import ResearchTransport
+
+            self._research_client = self._make_client(self._api_factory or ResearchTransport)
+        return self._research_client
+
+    def _make_client(self, factory: TushareApiFactory | None) -> TushareClient:
+        limits = dict(self._settings.data.endpoint_rate_limits_per_minute)
+        for endpoint in ("ths_member", "limit_list_d"):
+            limits[endpoint] = min(limits.get(endpoint, 200), 200)
+        return TushareClient(
+            token=self._settings.tushare_token,
+            api_factory=factory,
+            config=TushareClientConfig(
+                retry_attempts=self._settings.data.retry_attempts,
+                rate_limit_per_minute=self._settings.data.rate_limit_per_minute,
+                request_interval_seconds=self._settings.data.request_interval_seconds,
+                backoff_base_seconds=self._settings.data.backoff_base_seconds,
+                backoff_max_seconds=self._settings.data.backoff_max_seconds,
+                endpoint_rate_limits_per_minute=limits,
+            ),
+        )
 
     @staticmethod
     def _with_calendar_first(dataset_names: tuple[str, ...]) -> tuple[str, ...]:
