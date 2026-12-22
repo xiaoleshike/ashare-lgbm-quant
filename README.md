@@ -64,6 +64,12 @@ Use `--all-datasets` only for intentional, supervised maintenance. Initializatio
 of the full registry requires both date bounds. An optional endpoint may be skipped
 even when the command exits successfully.
 
+[Board quotes, dated constituents, rankings and limit pools](docs/data_ingestion.md#board-sources)
+require a bounded first download. Only seeded dated feeds participate in
+all-dataset updates. They are not daily scoring inputs. See the
+[Tushare roadmap and optional MCP assessment](docs/tushare_research_roadmap.md)
+before enabling another source. Batch ingestion does not require MCP.
+
 ## Feature diagnostics
 
 After rebuilding and validating universe, labels, and features, run leakage-controlled diagnostics

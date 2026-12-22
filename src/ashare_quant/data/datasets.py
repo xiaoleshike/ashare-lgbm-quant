@@ -35,6 +35,7 @@ FetchMode = Literal[
     "publication_date_range",
     "exchange_trade_date",
     "ths_members_snapshot",
+    "board_day",
 ]
 Partitioning = Literal["snapshot", "trade_month", "date_month"]
 
@@ -61,6 +62,38 @@ class DatasetSpec:
     optional: bool = False
     string_columns: tuple[str, ...] = ()
     requires_bounded_init: bool = False
+    first_available_date: str | None = None
+
+
+def _board_day(
+    name: str,
+    limit: int,
+    *,
+    columns: tuple[str, ...] = (),
+    keys: tuple[str, ...] = (),
+    since: str | None = None,
+    **params: str,
+) -> DatasetSpec:
+    """Opt-in research feeds. Board and security codes are provider identities."""
+
+    key = ("trade_date", "ts_code", *keys)
+    return DatasetSpec(
+        name=name,
+        endpoint=name,
+        kind="special",
+        primary_key=key,
+        required_columns=(*key, *columns),
+        partitioning="trade_month",
+        fetch_mode="board_day",
+        date_column="trade_date",
+        uses_trade_calendar=True,
+        response_row_limit=limit,
+        requires_bounded_init=True,
+        first_available_date=since,
+        revision_lookback_open_days=2,
+        string_columns=key,
+        params=dict(params),
+    )
 
 
 DATASET_SPECS: dict[str, DatasetSpec] = {
@@ -519,6 +552,7 @@ DATASET_SPECS: dict[str, DatasetSpec] = {
         required_columns=("ts_code", "name"),
         partitioning="snapshot",
         params={"exchange": "A", "type": "N"},
+        response_row_limit=5000,
     ),
     "concept_detail": DatasetSpec(
         name="concept_detail",
@@ -529,6 +563,33 @@ DATASET_SPECS: dict[str, DatasetSpec] = {
         partitioning="snapshot",
         fetch_mode="ths_members_snapshot",
     ),
+    "ts_index": _board_day("ts_index", 3000, columns=("name", "item_size"), since="20250328"),
+    "ts_daily": _board_day("ts_daily", 3000, columns=("close",), since="20250328"),
+    "ts_member": _board_day("ts_member", 6000, keys=("con_code",), since="20250328"),
+    "ths_daily": _board_day("ths_daily", 3000, columns=("close",)),
+    "dc_index": _board_day("dc_index", 5000, columns=("name", "idx_type"), idx_type="概念板块"),
+    "dc_daily": _board_day(
+        "dc_daily", 2000, columns=("close",), since="20200101", idx_type="概念板块"
+    ),
+    "dc_member": _board_day("dc_member", 8000, keys=("con_code",), since="20241220"),
+    "tdx_index": _board_day(
+        "tdx_index", 1000, columns=("name", "idx_type", "idx_count"), idx_type="概念板块"
+    ),
+    "tdx_daily": _board_day("tdx_daily", 3000, columns=("close",)),
+    "tdx_member": _board_day("tdx_member", 3000, keys=("con_code",), since="20250328"),
+    "ths_hot": _board_day(
+        "ths_hot", 2000, columns=("rank", "data_type"), market="概念板块", is_new="Y"
+    ),
+    "dc_hot": _board_day(
+        "dc_hot",
+        2000,
+        columns=("rank", "data_type"),
+        keys=("request_hot_type",),
+        market="A股市场",
+        is_new="Y",
+    ),
+    "limit_list_ths": _board_day("limit_list_ths", 4000, keys=("limit_type",), since="20231101"),
+    "limit_list_d": _board_day("limit_list_d", 2500, keys=("limit",), since="20200101"),
     "moneyflow": DatasetSpec(
         name="moneyflow",
         endpoint="moneyflow",

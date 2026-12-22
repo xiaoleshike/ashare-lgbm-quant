@@ -1891,9 +1891,13 @@ def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
 
     dataset_names = selected_datasets(args)
     if args.data_command == "gaps":
-        reports = DataIngestionService(settings=settings, store=store).scan_gaps(
-            dataset_names, args.start_date, args.end_date
-        )
+        try:
+            reports = DataIngestionService(settings=settings, store=store).scan_gaps(
+                dataset_names, args.start_date, args.end_date
+            )
+        except DataIngestionError as error:
+            print(f"data gap check failed: {error}", file=sys.stderr)
+            return 2
         print_gap_reports(reports)
         return 1 if any(report.has_gaps for report in reports) else 0
 

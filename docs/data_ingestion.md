@@ -339,7 +339,8 @@ starting a very large multi-domain download.
 disk; it takes precedence over `--dataset`. On `update`, a missing maximum ordinarily
 starts at `data.default_start_date` (20100101 in the checked-in config). The scheduled
 full-update inherits this behavior for specs without a bounded-init guard. The three
-margin additions below are guarded; older expensive optional feeds are not.
+margin additions and the fourteen dated board feeds below are guarded; older
+expensive optional feeds are not.
 `--end-date` is a ceiling,
 not a lookback limit. `cyq_chips` can fan out across every historical code and date
 split; finance permission fallback fans out per code; `share_float` iterates calendar
@@ -360,6 +361,10 @@ Currently configured extended datasets include:
   `margin_mkt_d`, `margin_mkt_m`, `margin_secs`.
 - Special datasets: `concept`, `concept_detail`, `moneyflow`, `moneyflow_hsgt`,
   `broker_recommend`, `cyq_chips`, `cyq_perf`, `stk_factor`.
+- [Board quotes and constituents, rankings and limit pools](#board-sources):
+  `ts_index`, `ts_daily`, `ts_member`, `ths_daily`, `dc_index`, `dc_daily`,
+  `dc_member`, `tdx_index`, `tdx_daily`, `tdx_member`, `ths_hot`, `dc_hot`,
+  `limit_list_d`, `limit_list_ths`.
 - Macro data: `cn_gdp`, `cn_cpi`, `cn_ppi`, `cn_m`.
 
 Tushare permissions and fields vary by account and endpoint. Permission errors are
@@ -369,6 +374,92 @@ reported per dataset and skipped safely. If Tushare changes endpoint fields, upd
 The global request ceiling is configured by `data.rate_limit_per_minute`. Endpoints
 with stricter service-specific limits use `data.endpoint_rate_limits_per_minute`;
 `cyq_chips` is paced at 200 requests per minute independently of the global ceiling.
+
+### Board sources
+
+These are optional **raw research data**, not an input to daily production,
+Universe, features, training, screening or execution. No board identity or
+membership is inferred by matching names. The links are the provider
+specifications, not evidence of this account's entitlements or historical depth.
+See also the [Tushare research roadmap](tushare_research_roadmap.md).
+
+| CLI dataset / Tushare specification | Slice, limits and information boundary |
+|---|---|
+| [ts_index](https://tushare.pro/document/2?doc_id=555), [ts_daily](https://tushare.pro/document/2?doc_id=556), [ts_member](https://tushare.pro/document/2?doc_id=557) | From 20250328, caps 3000/3000/6000. Directory and members around 08:30, bars around 19:00. Historical index names and classification can be **current** metadata. Check each membership count against the dated `item_size`. |
+| [concept = ths_index](https://tushare.pro/document/2?doc_id=259), [concept_detail = ths_member](https://tushare.pro/document/2?doc_id=261), [ths_daily](https://tushare.pro/document/2?doc_id=260) | Keep the two old dataset names. Latest-only A-share concept directory (one request, reject a possible 5000-row truncation) and latest membership by code. Empty member responses prevent partial replacement. Do **not** project that membership into history. Dated bars (3000) include other index types; updates around 19:20 and 21:00. |
+| [dc_index](https://tushare.pro/document/2?doc_id=362), [dc_daily](https://tushare.pro/document/2?doc_id=382), [dc_member](https://tushare.pro/document/2?doc_id=363) | Request `idx_type=概念板块` for directory and quotes. Caps 5000/2000/8000. Quotes from 2020, members from 20241220. Require at least one member for each dated concept. No independent constituent total; this does not prove completeness. |
+| [tdx_index](https://tushare.pro/document/2?doc_id=376), [tdx_daily](https://tushare.pro/document/2?doc_id=378), [tdx_member](https://tushare.pro/document/2?doc_id=377) | Caps 1000/3000/3000. Concept directory, all-board quotes (no documented type filter), dated concept members from 20250328. Check against `idx_count`. Use the same day's directory for any concept-only view of quotes. |
+| [ths_hot](https://tushare.pro/document/2?doc_id=320), [dc_hot](https://tushare.pro/document/2?doc_id=321) | Latest daily snapshot only (`is_new=Y`, 2000 rows, around 22:30). THS concept ranking; DC **A-share** popularity and rising lists, not concept ranks. Keep both via the additional `request_hot_type` key. Preserve provider time if present; not intraday history. |
+| [limit_list_d](https://tushare.pro/document/2?doc_id=298), [limit_list_ths](https://tushare.pro/document/2?doc_id=355) | From 2020 and 20231101; caps 2500/4000. Stock events, not board constituents or executable limits. Separate U/D/Z by `limit` (ST excluded by provider), and five THS pools by `limit_type` including the documented spelling `连扳池`. THS specifies personal study/research only. |
+
+**Ingestion contract.** Use a bounded `init` (both dates) to opt in to each new
+series. A cold `update`, including `--all-datasets`, skips them. A seeded
+`update` replays two open sessions through the requested end. The existing
+weekly full update includes seeded feeds, not feeds seeded only in an isolated
+root. `--repair-gaps` additionally repairs older missing sessions starting at
+the first **stored** date, not 2010. To check a missing leading interval use
+explicit `gaps` dates, then a bounded `init`. The configured exchange calendar
+must cover every calendar date in scope. No known inception date is inferred
+from the first row. A skip, an empty day or a zero CLI exit is not proof of coverage.
+
+Requests use the existing SDK client, retry and pacing controls. `ths_member`
+and `limit_list_d` are capped locally at 200 requests/minute or the lower
+configured rate. Each dated slice uses `limit/offset` up to the lesser of the
+documented cap and `data.tushare_page_size`, at most 256 pages per slice.
+The SDK omits [has_more](https://tushare.pro/document/1?doc_id=130); fetch
+another page after every full page. Reject oversized, overlapping, wrong-date,
+wrong-identity and schema-changing pages. A columnless response is ambiguous
+even on the first page: the SDK can return it on HTTP failure. An empty
+response with the expected key columns is distinct. A short page alone does not prove
+no provider-side truncation. Dated membership requests independently fetch that
+day's directory and page the membership feed; only dated concept keys are
+retained from mixed DC/TDX responses. No automatic fallback to the THS snapshot.
+
+Buffer one complete session per dataset before atomically replacing the affected
+monthly partition. Base key: `trade_date,ts_code`; members add `con_code`;
+pool/ranking discriminators are listed above. An omitted prior key in a
+nonempty replay blocks the merge. Investigate corrections versus truncation
+instead of deleting keys. All-empty days leave gaps, never completion markers.
+Raw merges may revise existing values and are **not** historical as-of
+snapshots. Neither membership, publication time nor the final ranking can be
+assumed available at 19:30. Before research use, freeze actual availability and
+revisions separately. Do not treat provider board changes as stock returns.
+
+**Isolated operator pilot** (only after permission; one completed day, no real
+data calls in the offline test suite). Most feeds specify 6000 points, DC hot
+and THS limit pools have higher requirements; check the individual pages.
+Use a new root and avoid production hours. The storage override does not
+redirect the configured production lock or quality logs.
+
+```bash
+set -euo pipefail
+root=.local/board-pilot/raw
+test ! -e "$root"
+cmd=(.venv/bin/ashare-quant --config config/default.yaml data --storage-root "$root")
+feeds=(--dataset ts_index --dataset ts_daily --dataset ts_member)
+"${cmd[@]}" init "${feeds[@]}" --start-date 20261217 --end-date 20261217
+"${cmd[@]}" gaps "${feeds[@]}" --start-date 20261217 --end-date 20261217
+"${cmd[@]}" validate "${feeds[@]}"
+```
+
+Review the request count, page boundaries, per-board counts, skips and date
+coverage before any expansion. After acceptance, a separate increment can use
+`data --storage-root .local/board-pilot/raw update --dataset ts_index --dataset ts_daily --dataset ts_member --end-date 20261218 --repair-gaps`
+with the same CLI prefix. Exercise the remaining providers separately before
+canonical opt-in. The two THS snapshots do not take historical date filters;
+use `--refresh-snapshots` with both names when explicitly refreshing them.
+
+`data validate --dataset concept_detail` compares distinct board coverage and
+constituent counts against the stored directory. Read the **warnings** even
+when the schema and key checks say valid. On 2026-12-22 the local directory
+contained 395 boards, but 72,330 member rows covered 394. Board `886109.TI`
+was absent; another 279 board counts differed. The snapshots need not have
+been taken together. These differences are not proof of provider omissions.
+An interrupted snapshot refresh must not publish partial membership, but
+there is no cross-dataset atomic snapshot or independent historical proof.
+Although [ths_member](https://tushare.pro/document/2?doc_id=261) lists a date
+parameter, its description specifies latest membership. Verify historical
+semantics separately before relying on a dated request.
 
 ### Margin source contracts
 

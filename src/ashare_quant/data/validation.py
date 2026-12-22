@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -125,6 +126,7 @@ class DataValidator:
             quality = _Quality()
             rows = 0
             key_buckets: set[int] = set()
+            member_counts: Counter[str] = Counter()
             for frame in scan.frames(columns):
                 if not len(frame):
                     continue
@@ -147,6 +149,8 @@ class DataValidator:
                         )
                         key_buckets.add(number)
                 rows += len(frame)
+                if spec.name == "concept_detail" and not missing_pk:
+                    member_counts.update(frame.ts_code.dropna().astype(str))
                 if spec.date_column in frame:
                     append_frame(
                         connection,
@@ -179,6 +183,8 @@ class DataValidator:
                     warnings.extend(self._missing_trading_days(connection))
             if spec.name == "daily":
                 warnings.extend(self._daily_messages(quality))
+            if spec.name == "concept_detail" and not errors:
+                warnings.extend(self._concept_warnings(member_counts))
             if spec.name == "stk_limit":
                 limit_errors, limit_warnings = self._limit_messages(quality, connection)
                 errors.extend(limit_errors)
@@ -190,6 +196,27 @@ class DataValidator:
                 tuple(errors),
                 tuple(warnings),
             )
+
+    def _concept_warnings(self, counts: Counter[str]) -> list[str]:
+        """Latest-only THS snapshots may have different observation times."""
+
+        directory = self._store.read_dataset(get_dataset_spec("concept"))
+        if directory.empty or not {"ts_code", "count"}.issubset(directory):
+            return ["ths_index counts unavailable; cannot reconcile ths_member snapshot"]
+        codes = directory.ts_code.astype(str)
+        expected = pd.to_numeric(directory["count"], errors="coerce")
+        actual = codes.map(dict(counts))
+        missing = sorted(codes[actual.isna() & expected.ne(0).fillna(True)])
+        extra = sorted(set(counts).difference(codes))
+        changed = int((actual.notna() & expected.notna() & actual.ne(expected)).sum())
+        unknown = int(expected.isna().sum())
+        if missing or extra or changed or unknown:
+            return [
+                f"THS snapshot mismatch: missing_boards={len(missing)} sample={missing[:3]} "
+                f"extra_boards={len(extra)} count_differences={changed} unknown_counts={unknown}; "
+                "directory and members may be from different refreshes"
+            ]
+        return []
 
     @staticmethod
     def _absent(spec: DatasetSpec, *, empty: bool) -> ValidationResult:

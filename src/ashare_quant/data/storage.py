@@ -297,7 +297,7 @@ class ParquetDataStore:
             return merge_observations(frames)
         if path.exists():
             existing = pd.read_parquet(path)
-            if spec.name == "margin_secs":
+            if spec.name == "margin_secs" or spec.fetch_mode == "board_day":
                 # Missing keys on a replay might be removals OR a partial provider response.
                 previous = existing.loc[existing["trade_date"].isin(frame["trade_date"])]
                 key = list(spec.primary_key)
@@ -305,8 +305,9 @@ class ParquetDataStore:
                     pd.MultiIndex.from_frame(frame[key])
                 )
                 if len(absent):
+                    kind = "membership keys" if spec.name == "margin_secs" else "keys"
                     raise DataValidationError(
-                        f"{spec.name} refetch omits {len(absent)} prior membership keys "
+                        f"{spec.name} refetch omits {len(absent)} prior {kind} "
                         f"(sample={absent[:3].tolist()}); cannot distinguish a removal "
                         "from incomplete coverage; partition unchanged"
                     )

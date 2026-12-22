@@ -260,6 +260,7 @@ def test_all_dataset_cold_update_does_not_dispatch_margin_endpoints(tmp_path, mo
     selected = selected_datasets(args)
     results = service.update(selected, args.end_date)
     margin = {"margin_mkt_d", "margin_mkt_m", "margin_secs"}
-    assert {r.dataset for r in results if r.skipped} == margin
-    assert set(dispatched) == set(selected) - margin
+    boards = {n for n in selected if get_dataset_spec(n).fetch_mode == "board_day"}
+    assert {r.dataset for r in results if r.skipped} == margin | boards
+    assert set(dispatched) == set(selected) - margin - boards
     assert not provider.calls

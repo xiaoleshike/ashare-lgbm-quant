@@ -12,6 +12,7 @@ from pathlib import Path
 import pandas as pd
 
 from ashare_quant.config import AppSettings
+from ashare_quant.data.board_feeds import fetch_board_day
 from ashare_quant.data.datasets import DEFAULT_DATASETS, DatasetSpec, get_dataset_spec
 from ashare_quant.data.exceptions import (
     DataValidationError,
@@ -20,7 +21,7 @@ from ashare_quant.data.exceptions import (
     TushareRequestError,
 )
 from ashare_quant.data.share_float_observations import capture_observations, merge_observations
-from ashare_quant.data.storage import ParquetDataStore
+from ashare_quant.data.storage import DatasetStatus, ParquetDataStore
 from ashare_quant.data.tushare_client import TushareApiFactory, TushareClient, TushareClientConfig
 
 LOGGER = logging.getLogger(__name__)
@@ -103,7 +104,7 @@ class DataIngestionService:
         if any(get_dataset_spec(name).requires_bounded_init for name in dataset_names):
             if not start_date or not end_date:
                 raise DataValidationError(
-                    "margin publication init requires explicit start and end dates"
+                    "bounded dataset init requires explicit start and end dates"
                 )
             for day in (start_date, end_date):
                 try:
@@ -131,22 +132,25 @@ class DataIngestionService:
 
         end = end_date or today_yyyymmdd()
         # Preflight before adding calendar dependencies; never implicitly seed these endpoints.
-        seed_maxima = {
-            name: self._store.max_date(spec)
+        seeds = {
+            name: self._store.status(spec)
             for name in dataset_names
             if (spec := get_dataset_spec(name)).requires_bounded_init
         }
-        unseeded = {name for name, maximum in seed_maxima.items() if maximum is None}
+        unseeded = {name for name, seed in seeds.items() if seed.max_date is None}
         results = [
             DownloadResult(
                 name, skipped=True, message="requires init with explicit start and end dates"
             )
-            for name in seed_maxima
+            for name in seeds
             if name in unseeded
         ]
         active = tuple(name for name in dataset_names if name not in unseeded)
         for name in self._with_calendar_first(active):
             spec = get_dataset_spec(name)
+            if spec.fetch_mode == "board_day":
+                results.extend(self._update_board(spec, seeds[name], end, repair_gaps))
+                continue
             if repair_gaps:
                 results.extend(
                     self.repair_gaps((name,), self._settings.data.default_start_date, end)
@@ -167,7 +171,7 @@ class DataIngestionService:
                 )
                 continue
 
-            max_date = seed_maxima[name] if name in seed_maxima else self._store.max_date(spec)
+            max_date = seeds[name].max_date if name in seeds else self._store.max_date(spec)
             start = self._incremental_start_date(spec, max_date, end)
             if start > end:
                 results.append(
@@ -175,6 +179,30 @@ class DataIngestionService:
                 )
                 continue
             results.append(self._download_dataset(spec, start, end))
+        return results
+
+    def _update_board(
+        self, spec: DatasetSpec, seed: DatasetStatus, end: str, repair: bool
+    ) -> list[DownloadResult]:
+        """Keep weekly repairs inside the seed and disjoint from the revision window."""
+
+        if not seed.min_date or not seed.max_date:
+            raise DataValidationError(f"{spec.name} invalid seed dates")
+        if end < seed.min_date:
+            return [DownloadResult(spec.name, skipped=True, message="before seed")]
+        days = self._board_sessions(spec, seed.min_date, end)
+        prior = [day for day in days if day <= seed.max_date]
+        if (
+            not prior
+            or prior[0] != seed.min_date
+            or (seed.max_date <= end and prior[-1] != seed.max_date)
+        ):
+            raise DataValidationError(f"{spec.name} seed not covered by trade_cal")
+        index = max(0, len(prior) - spec.revision_lookback_open_days)
+        results = []
+        if repair and index:
+            results.extend(self.repair_gaps((spec.name,), seed.min_date, prior[index - 1]))
+        results.append(self._download_dataset(spec, prior[index], end))
         return results
 
     def scan_gaps(
@@ -185,10 +213,10 @@ class DataIngestionService:
     ) -> list[GapReport]:
         """Report missing expected trading dates without downloading data."""
 
-        start = start_date or self._settings.data.default_start_date
         end = end_date or today_yyyymmdd()
         return [
-            self._scan_dataset_gaps(get_dataset_spec(name), start, end) for name in dataset_names
+            self._scan_dataset_gaps(get_dataset_spec(name), start_date, end)
+            for name in dataset_names
         ]
 
     def repair_gaps(
@@ -199,12 +227,11 @@ class DataIngestionService:
     ) -> list[DownloadResult]:
         """Download only missing trading dates detected from trade_cal coverage."""
 
-        start = start_date or self._settings.data.default_start_date
         end = end_date or today_yyyymmdd()
         results: list[DownloadResult] = []
         for name in dataset_names:
             spec = get_dataset_spec(name)
-            report = self._scan_dataset_gaps(spec, start, end, bootstrap_calendar=True)
+            report = self._scan_dataset_gaps(spec, start_date, end, bootstrap_calendar=True)
             if report.skipped:
                 results.append(DownloadResult(spec.name, skipped=True, message=report.message))
                 continue
@@ -212,11 +239,16 @@ class DataIngestionService:
                 results.append(DownloadResult(spec.name, skipped=True, message="no gaps detected"))
                 continue
             rows_written = self._repair_dataset_gaps(spec, report)
+            message = f"repaired gaps={len(report.missing_dates)}"
+            if spec.fetch_mode == "board_day":
+                remaining = self._scan_dataset_gaps(spec, report.start_date, end).missing_dates
+                repaired = len(report.missing_dates) - len(remaining)
+                message = f"repaired gaps={repaired} remaining={len(remaining)}"
             results.append(
                 DownloadResult(
                     spec.name,
                     rows_written=rows_written,
-                    message=f"repaired gaps={len(report.missing_dates)}",
+                    message=message,
                 )
             )
         return results
@@ -256,6 +288,8 @@ class DataIngestionService:
     ) -> DownloadResult:
         rows_written = 0
         try:
+            if spec.name in {"concept", "concept_detail"}:
+                return self._refresh_snapshot(spec, start_date, end_date)
             if spec.fetch_mode == "finance_period_vip":
                 rows_written = self._download_finance(spec, start_date, end_date)
             elif spec.fetch_mode == "ts_code_date_range":
@@ -275,11 +309,29 @@ class DataIngestionService:
             return DownloadResult(spec.name, rows_written=rows_written)
         except TusharePermissionError as error:
             LOGGER.warning("dataset skipped for permission error", extra={"dataset": spec.name})
-            return DownloadResult(spec.name, skipped=True, message=str(error))
+            return DownloadResult(spec.name, rows_written, skipped=True, message=str(error))
 
     def _scan_dataset_gaps(
-        self, spec: DatasetSpec, start_date: str, end_date: str, *, bootstrap_calendar: bool = False
+        self,
+        spec: DatasetSpec,
+        start_date: str | None,
+        end_date: str,
+        *,
+        bootstrap_calendar: bool = False,
     ) -> GapReport:
+        if spec.fetch_mode == "board_day" and (start_date is None or bootstrap_calendar):
+            first = self._store.status(spec).min_date
+            if first is None:
+                return GapReport(
+                    spec.name,
+                    start_date or end_date,
+                    end_date,
+                    0,
+                    skipped=True,
+                    message="requires bounded init",
+                )
+            start_date = max(first, start_date or first)
+        start_date = start_date or self._settings.data.default_start_date
         if not self._supports_gap_detection(spec):
             return GapReport(
                 spec.name,
@@ -290,7 +342,10 @@ class DataIngestionService:
                 message="gap detection is not defined for this dataset fetch mode",
             )
 
-        open_dates = self._open_dates(start_date, end_date, bootstrap=bootstrap_calendar)
+        if spec.fetch_mode == "board_day":
+            open_dates = self._board_sessions(spec, start_date, end_date)
+        else:
+            open_dates = self._open_dates(start_date, end_date, bootstrap=bootstrap_calendar)
         if not open_dates:
             return GapReport(
                 spec.name,
@@ -379,6 +434,10 @@ class DataIngestionService:
     def _repair_dataset_gaps(self, spec: DatasetSpec, report: GapReport) -> int:
         if spec.fetch_mode == "index_codes":
             return self._repair_index_gaps(spec, report)
+        if spec.fetch_mode == "board_day":
+            return sum(
+                self._store.write(spec, self._board_day(spec, day)) for day in report.missing_dates
+            )
         if spec.fetch_mode != "trade_date":
             return 0
         rows_written = 0
@@ -421,7 +480,7 @@ class DataIngestionService:
             spec.uses_trade_calendar
             and spec.date_column is not None
             and spec.partitioning == "trade_month"
-            and spec.fetch_mode in {"trade_date", "index_codes"}
+            and spec.fetch_mode in {"trade_date", "index_codes", "board_day"}
         )
 
     def _should_skip_snapshot_refresh(self, spec: DatasetSpec, refresh_snapshots: bool) -> bool:
@@ -468,6 +527,8 @@ class DataIngestionService:
                 message="snapshot refreshed",
             )
         except TushareRequestError as error:
+            if spec.name in {"concept", "concept_detail"} and not self._store.status(spec).exists:
+                raise
             LOGGER.warning(
                 "snapshot refresh failed; existing snapshot preserved",
                 extra={"dataset": spec.name},
@@ -575,7 +636,25 @@ class DataIngestionService:
             params["fields"] = fields
 
         if spec.fetch_mode == "snapshot":
-            yield self._query(spec, **params)
+            frame = self._query(spec, **params)
+            if spec.name == "concept":
+                if frame.empty:
+                    raise TushareNoDataError("empty response for ths_index concept directory")
+                if spec.response_row_limit and len(frame) >= spec.response_row_limit:
+                    raise DataValidationError("ths_index reached row limit")
+                if (
+                    "ts_code" not in frame
+                    or any(
+                        key in frame and not frame[key].eq(str(value)).fillna(False).all()
+                        for key, value in params.items()
+                    )
+                    or frame.ts_code.duplicated().any()
+                    or not frame.ts_code.astype("string")
+                    .str.fullmatch(r"[0-9]+\.TI", na=False)
+                    .all()
+                ):
+                    raise DataValidationError("invalid ths_index board identity")
+            yield frame
             return
         if spec.fetch_mode == "stock_basic_statuses":
             for status in self._settings.data.stock_list_statuses:
@@ -641,13 +720,21 @@ class DataIngestionService:
         if spec.fetch_mode == "ths_members_snapshot":
             concept_codes = self._concept_codes(start_date, end_date)
             for ts_code in concept_codes:
-                try:
-                    yield self._query(spec, ts_code=ts_code, **params)
-                except TushareNoDataError:
-                    LOGGER.info(
-                        "dataset entity skipped because Tushare returned no data",
-                        extra={"dataset": spec.name, "ts_code": ts_code},
-                    )
+                frame = self._query(spec, ts_code=ts_code, **params)
+                if frame.empty:
+                    raise TushareNoDataError(f"missing ths_member snapshot for {ts_code}")
+                if (
+                    not set(spec.primary_key).issubset(frame)
+                    or not frame.ts_code.eq(ts_code).fillna(False).all()
+                    or frame.con_code.isna().any()
+                    or frame.con_code.duplicated().any()
+                ):
+                    raise DataValidationError(f"invalid ths_member identity for {ts_code}")
+                yield frame
+            return
+        if spec.fetch_mode == "board_day":
+            for day in self._board_sessions(spec, start_date, end_date):
+                yield self._board_day(spec, day)
             return
         if spec.fetch_mode == "trade_date":
             for trade_date in self._open_dates(start_date, end_date):
@@ -696,6 +783,30 @@ class DataIngestionService:
                 yield self._query(spec, hs_type=hs_type, **params)
             return
         raise ValueError(f"Unsupported fetch mode: {spec.fetch_mode}")
+
+    def _board_sessions(self, spec: DatasetSpec, start: str, end: str) -> tuple[str, ...]:
+        start = max(start, spec.first_available_date or start)
+        if start > end:
+            return ()
+        cal = self._store.read_dataset(get_dataset_spec("trade_cal"), start, end)
+        cal = cal.loc[cal.exchange.eq(self._settings.data.calendar_exchange)]
+        flags = pd.to_numeric(cal.is_open, errors="coerce")
+        if (
+            sorted(cal.cal_date) != pd.date_range(start, end).strftime("%Y%m%d").tolist()
+            or not flags.isin([0, 1]).all()
+        ):
+            raise DataValidationError(
+                f"{spec.name} incomplete or invalid trade_cal for {start}..{end}"
+            )
+        return tuple(sorted(cal.loc[flags.eq(1), "cal_date"]))
+
+    def _board_day(self, spec: DatasetSpec, day: str) -> DataFrame:
+        frame = fetch_board_day(
+            self._get_client(), spec, day, self._settings.data.tushare_page_size
+        )
+        if frame.empty:
+            self._handle_empty_fetch(spec, day)
+        return frame
 
     def _bounded_publication(
         self, spec: DatasetSpec, first: str, last: str, **params: object
@@ -965,7 +1076,8 @@ class DataIngestionService:
         concepts = self._store.read_dataset(concept_spec)
         if concepts.empty:
             for frame in self._iter_fetch_frames(concept_spec, start_date, end_date):
-                self._store.write(concept_spec, frame)
+                if not frame.empty:
+                    self._store.replace_snapshot(concept_spec, frame)
             concepts = self._store.read_dataset(concept_spec)
         if concepts.empty or "ts_code" not in concepts.columns:
             return ()
@@ -989,6 +1101,9 @@ class DataIngestionService:
 
     def _get_client(self) -> TushareClient:
         if self._client is None:
+            limits = dict(self._settings.data.endpoint_rate_limits_per_minute)
+            for endpoint in ("ths_member", "limit_list_d"):
+                limits[endpoint] = min(limits.get(endpoint, 200), 200)
             self._client = TushareClient(
                 token=self._settings.tushare_token,
                 api_factory=self._api_factory,
@@ -998,9 +1113,7 @@ class DataIngestionService:
                     request_interval_seconds=self._settings.data.request_interval_seconds,
                     backoff_base_seconds=self._settings.data.backoff_base_seconds,
                     backoff_max_seconds=self._settings.data.backoff_max_seconds,
-                    endpoint_rate_limits_per_minute=dict(
-                        self._settings.data.endpoint_rate_limits_per_minute
-                    ),
+                    endpoint_rate_limits_per_minute=limits,
                 ),
             )
         return self._client
@@ -1013,6 +1126,13 @@ class DataIngestionService:
             names.insert(0, "trade_cal")
         if "trade_cal" in names:
             names.insert(0, names.pop(names.index("trade_cal")))
+        if (
+            "concept_detail" in names
+            and "concept" in names
+            and names.index("concept") > names.index("concept_detail")
+        ):
+            names.remove("concept")
+            names.insert(names.index("concept_detail"), "concept")
         return tuple(names)
 
 
