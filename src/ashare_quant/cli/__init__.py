@@ -2157,7 +2157,7 @@ def run_features_command(args: argparse.Namespace) -> int:
 
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
-    if args.features_command in {"adjustment-release", "adjustment-check"}:
+    if args.features_command in {"adjustment-release", "adjustment-check", "adjustment-close"}:
         from ashare_quant.cli.feature_adjustment import run_adjustment_command
 
         return run_adjustment_command(args, settings)

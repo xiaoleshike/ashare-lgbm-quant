@@ -126,6 +126,12 @@ def verify_feature_release(processed_root: Path, as_of: str, manifest: Record) -
         require(provenance is None or as_of < requested_start, "wrong era")
         return
     if as_of < release.effective:
+        permit = processed_root / ROOT / "close_permits" / f"{as_of}.json"
+        if as_of >= requested_start and (permit.exists() or permit.is_symlink()):
+            require(
+                isinstance(provenance, dict) and "close_permit" in provenance,
+                "missing close provenance",
+            )
         if provenance is None or as_of < requested_start:
             return
         # A newly installed version takes effect on the next open. The last
@@ -142,6 +148,24 @@ def verify_feature_release(processed_root: Path, as_of: str, manifest: Record) -
     if not isinstance(provenance, dict):
         raise DataValidationError("missing feature release provenance")
     proof = dict(provenance)
+    if requested_start < release.effective:
+        from ashare_quant.features.adjustment_close import read_close_permit
+
+        require(
+            "close_permit" in proof
+            and proof.get("version") == release.version
+            and requested_start == as_of == proof.get("end"),
+            "stale or incomplete feature release provenance",
+        )
+        receipt = read_close_permit(release, requested_start)
+        require(
+            proof.get("close_permit") == receipt["receipt_sha256"]
+            and proof.get("observed") == {as_of: release.metadata["sessions"][as_of]}
+            and proof.get("probed") == receipt["proposal"]["anchors"],
+            "invalid single-close feature proof",
+        )
+    else:
+        require("close_permit" not in proof, "close permit outside cutoff")
     require(
         proof.pop("digest", None) == digest(proof)
         and proof.get("version") == release.version
@@ -149,7 +173,7 @@ def verify_feature_release(processed_root: Path, as_of: str, manifest: Record) -
         and proof.get("effective_from") == release.effective
         and proof.get("start") == requested_start
         and proof.get("end") == manifest.get("requested_end_date")
-        and release.effective <= requested_start <= as_of <= proof.get("end", "")
+        and requested_start <= as_of <= proof.get("end", "")
         and as_of in proof.get("observed", {})
         and as_of in proof.get("probed", []),
         "stale or incomplete feature release provenance",
@@ -261,7 +285,12 @@ def apply_release(
 ) -> Record:
     """Check the full loaded window before any rolling calculation or write."""
     meta = release.metadata
-    require(start >= release.effective, "historical start predates release")
+    close_permit = None
+    if start < release.effective:
+        from ashare_quant.features.adjustment_close import permit_for_build
+
+        require(probe and start == end == meta["through"], "historical start predates release")
+        close_permit = permit_for_build(settings, release, start)
     require(history_start >= meta["start"], "history predates verified source coverage")
     resolver = SecurityIdentityResolver.from_path(settings.security_identity.mapping_path)
     require(resolver.mapping_hash == meta["mapping_hash"], "security mapping changed")
@@ -270,6 +299,9 @@ def apply_release(
     raw = source_rows(inputs["daily"], inputs["adj_factor"], dates)
     hashes = session_hashes(raw)
     expected = dict(meta["sessions"])
+    if previous is not None and previous.get("requested_end_date") == meta["through"]:
+        # Verify the boundary even if a prior writer stripped its whole adjustment proof.
+        verify_feature_release(settings.paths.processed_data, meta["through"], previous)
     if previous is not None and previous.get("requested_end_date", "") >= release.effective:
         require(
             isinstance(previous.get("feature_adjustment"), dict), "missing prior feature provenance"
@@ -313,9 +345,16 @@ def apply_release(
         "start": start,
         "end": end,
         "history_start": history_start,
-        "observed": {day: h for day, h in hashes.items() if day > meta["through"]},
+        "observed": {
+            day: h
+            for day, h in hashes.items()
+            if day > meta["through"] or (close_permit and day == start)
+        },
         "probed": list(anchors),
         "source_digest": digest(hashes),
     }
+    if close_permit is not None:
+        require(anchors == tuple(sorted(meta["sessions"])[-2:]), "missing close anchors")
+        identity["close_permit"] = close_permit
     identity["digest"] = digest(identity)
     return identity

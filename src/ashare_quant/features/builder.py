@@ -78,7 +78,11 @@ class FeatureBuilder:
         release = self._release()
         proof = None
         if release is not None:
-            require(start_date >= release.effective, "historical rebuild requires an isolated root")
+            if start_date < release.effective:
+                require(
+                    start_date == end_date == release.metadata["through"],
+                    "historical rebuild requires an isolated root",
+                )
             previous = read_manifest(self._feature_store.dataset_dir)
             require(
                 previous is not None or not any(self._feature_store.dataset_dir.rglob("*.parquet")),
@@ -118,6 +122,13 @@ class FeatureBuilder:
             rows_built += len(frame)
             if not frame.empty:
                 changed_partitions.update(frame["trade_date"].astype(str).str[:6].unique())
+            if release is not None and proof is not None and "close_permit" in proof:
+                from ashare_quant.features.adjustment_close import permit_for_build
+
+                require(
+                    permit_for_build(self._settings, release, start_date) == proof["close_permit"],
+                    "close permit changed during build",
+                )
             rows_written += self._feature_store.write(frame)
             feature_columns = feature_column_names(frame)
             feature_count = len(feature_columns) if feature_columns else feature_count

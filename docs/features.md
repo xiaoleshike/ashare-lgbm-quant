@@ -138,7 +138,8 @@ the release. Refer to the CLI help for each operation.
 
 The effective date is the next verified open after installation. Source coverage
 must extend through the most recent completed session. The builder blocks
-historical writes to the deployed root. An offline preview before the boundary
+historical writes to the deployed root. A narrowly scoped exception for an
+unpublished close is described below. An offline feature preview before the boundary
 keeps the old semantics. On a new production build, verify source identities
 and exact daily content over the loaded history, including dates bound by the
 previous build. Apply the approved factors only through the source cutoff.
@@ -160,6 +161,37 @@ scoring. Ingestion or Universe updates already completed earlier in the daily
 run remain visible. A stage error may require reconciliation of the affected
 partition before retrying. Corporate actions, taxes and position transformations
 require their own qualified evidence.
+
+## One unpublished close
+
+If a reviewed release was installed **after the close but before that day's
+production build**, leave its version and next-open effective date intact.
+The following operation can authorize only the verified cutoff itself, on the
+same Shanghai date at or after both 15:00 and the configured market data ready
+time. A prior missed day is never eligible.
+
+1. With the production config, run `features adjustment-check` to identify the
+   active version. Run `features adjustment-close --as-of YYYYMMDD --expected-active ID`
+   for a read-only preflight. This is not an offline feature preview: it checks
+   the local parent history, patch and two remote factor cross-sections.
+2. Review the returned session, candidate, version, prior feature manifest,
+   anchors and ordinary effective date. Only with explicit operator approval,
+   repeat the command with `--apply-preview-sha256 SHA256` using that exact
+   preview digest. This repeats validation under the production writer lock
+   and issues one dated receipt with the actual issuance time under
+   `feature_adjustments/close_permits/YYYYMMDD.json`. It does not start a run.
+3. Leave the single-session build to the normal scheduler. At consumption the
+   builder checks the release, receipt, source history, live anchors and
+   unpublished state. The manifest binds the receipt digest, both probe dates
+   and the observed session. Verify the production run and its downstream
+   stages separately. The next normal build checks the preceding close proof;
+   it does not inherit permission for another date.
+
+A changed input, version hold, overdue Paper order, already built feature day,
+existing Paper activity or partial publication blocks the corresponding check.
+Stop and preserve the evidence. Never delete a receipt, change the clock, or
+reissue over a partial build. Use isolated retrospective analysis for late
+signals; settlement of already frozen Paper orders is a separate operation.
 
 ## Retrospective comparison of fixed models
 

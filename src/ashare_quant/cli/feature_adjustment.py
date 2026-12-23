@@ -27,6 +27,15 @@ from ashare_quant.orchestration.lock import (
 
 
 def add_adjustment_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    close = commands.add_parser(
+        "adjustment-close",
+        help="Preview or authorize the active repair for today's unpublished close.",
+    )
+    close.add_argument("--as-of", required=True, help="Current Shanghai trading date (YYYYMMDD).")
+    close.add_argument("--expected-active", required=True, help="Exact installed version ID.")
+    close.add_argument(
+        "--apply-preview-sha256", help="Issue only the exact previewed authorization."
+    )
     check = commands.add_parser(
         "adjustment-check", help="Validate the active release or rehearse a pinned candidate."
     )
@@ -54,6 +63,14 @@ def run_adjustment_command(args: argparse.Namespace, settings: AppSettings) -> i
     today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
     try:
         require(args.processed_root is None and args.storage_root is None, "use configured roots")
+        if args.features_command == "adjustment-close":
+            from ashare_quant.features.adjustment_close import authorize_close
+
+            result = authorize_close(
+                settings, args.as_of, args.expected_active, apply_preview=args.apply_preview_sha256
+            )
+            print(json.dumps(result))
+            return 0
         require(bool(args.candidate) == bool(args.digest), "candidate and digest required together")
         if args.candidate:
             require(

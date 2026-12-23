@@ -108,6 +108,12 @@ manifest.
 See [model_lifecycle.md](model_lifecycle.md), [incident_response.md](incident_response.md), and
 [recovery_manual.md](recovery_manual.md) for governed transitions and recovery.
 
+For an adjustment revision on today's as-yet unpublished close, follow
+[the single-close preflight](features.md#one-unpublished-close). Preserve the
+installed versions, pointer, required marker and dated receipts alongside the
+feature manifests. Do not advance a historical signal into the next Paper
+session or run a second writer alongside the scheduler.
+
 ## Mature observation stage and current drift
 
 The production CLI now injects `performance_observation` between shadow prediction
