@@ -26,7 +26,15 @@ from ashare_quant.data.research_feeds import verify_observations
 from ashare_quant.data.storage import ParquetDataStore
 
 LOGGER = logging.getLogger(__name__)
-ValidationStatus = Literal["valid", "invalid", "missing", "empty", "skipped_optional"]
+ValidationStatus = Literal[
+    "valid",
+    "valid_with_quarantine",
+    "invalid",
+    "missing",
+    "empty",
+    "skipped_optional",
+    "refresh_failed",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,8 +114,18 @@ class DataValidator:
         if not scan.files:
             return self._absent(spec, empty=False)
         if spec.fetch_mode == "research_observations":
-            if not verify_observations(spec.name, scan.frames()):
+            audit = verify_observations(
+                spec.name, scan.frames(), calendar=self._store.observation_calendar(spec)
+            )
+            if not audit.rows:
                 return self._absent(spec, empty=True)
+            if audit.days:
+                return ValidationResult(
+                    spec.name,
+                    True,
+                    "valid_with_quarantine",
+                    warnings=(f"raw integrity only; {audit.summary()}",),
+                )
             return ValidationResult(spec.name, True, "valid")
         with validation_database() as connection:
             if spec.name == "share_float":

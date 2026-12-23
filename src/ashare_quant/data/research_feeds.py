@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -126,6 +127,9 @@ FEEDS = {
 
 KEY = ("source_date", "source_version", "source_ordinal")
 META = (*KEY, "observed_at_utc", "source_query", "source_rows", "source_scope")
+# Extra native inputs needed when projecting only usable dates.
+QUALITY_FEEDS = {"stk_holdernumber": ("holder_num",), "report_rc": ("ts_code",), "bak_basic": ()}
+QUALITY_COLUMNS = ("source_quality", "source_quarantined_rows")
 MAX_PAGES = 32
 MAX_DAYS = 31
 SECURITY = r"[0-9]{6}\.(SH|SZ|BJ)"
@@ -184,9 +188,60 @@ def _encoded_rows(frame: pd.DataFrame) -> list[str]:
     ]
 
 
+def _missing_holders(frame: pd.DataFrame) -> pd.Series:
+    counts = pd.to_numeric(frame.holder_num, errors="coerce")
+    valid = (counts.gt(0) & counts.mod(1).eq(0)).fillna(False)
+    missing = frame.holder_num.isna()
+    if (~missing & ~valid).any():
+        raise DataValidationError("invalid holder_num")
+    return missing
+
+
+def observation_quality(name: str, frame: pd.DataFrame, calendar: Mapping[str, bool]) -> pd.Series:
+    """Recompute row usability from original values, never from a stored flag."""
+    result = pd.Series("OK", index=frame.index, dtype="string")
+    if name == "stk_holdernumber":
+        result.loc[_missing_holders(frame)] = "MISSING_HOLDER_NUM"
+    elif name == "report_rc":
+        valid = frame.ts_code.astype("string").str.fullmatch(SECURITY, na=False)
+        result.loc[~valid] = "INVALID_SECURITY_IDENTITY"
+    elif name == "bak_basic":
+        flags = frame.source_date.map(calendar)
+        if flags.isna().any():
+            raise DataValidationError("bak_basic: missing trade_cal coverage")
+        result.loc[flags.eq(False)] = "NON_TRADING_DAY"
+    if "source_quality" in frame:
+        # Old partitions may have no flags; never trust them to allow a row.
+        stored = frame.source_quality
+        if (stored.notna() & ~result.eq(stored)).any():
+            raise DataValidationError(f"{name}: source_quality disagrees with raw evidence")
+    return result
+
+
+@dataclass
+class ObservationAudit:
+    rows: int = 0
+    reasons: Counter[str] = field(default_factory=Counter)
+    days: set[str] = field(default_factory=set)
+
+    def record(self, frame: pd.DataFrame, quality: pd.Series) -> None:
+        self.rows += len(frame)
+        rejected = quality.ne("OK")
+        self.reasons.update(quality.loc[rejected])
+        self.days.update(frame.loc[rejected, "source_date"])
+
+    def summary(self) -> str:
+        sample = ",".join(sorted(self.days)[:10])
+        return (
+            f"usable_rows={self.rows - self.reasons.total()} "
+            f"quarantined_rows={self.reasons.total()} affected_dates={len(self.days)} "
+            f"first_dates={sample} reasons={dict(sorted(self.reasons.items()))}"
+        )
+
+
 def _check(name: str, day: str, frame: pd.DataFrame, params: dict[str, str]) -> None:
     feed = FEEDS[name]
-    if not frame.columns.is_unique or set(frame.columns).intersection(META):
+    if not frame.columns.is_unique or set(frame.columns).intersection(META + QUALITY_COLUMNS):
         raise DataValidationError(f"{name}: duplicate or reserved columns")
     if not set(feed.columns).issubset(frame):
         raise DataValidationError(f"{name}: unexpected schema or unverified empty response")
@@ -203,6 +258,10 @@ def _check(name: str, day: str, frame: pd.DataFrame, params: dict[str, str]) -> 
             raise DataValidationError(f"{name}: wrong {key}")
     for code in ("ts_code", "con_code"):
         pattern = FUND if name == "fund_portfolio" else SECURITY
+        if name == "report_rc" and code == "ts_code":
+            # Preserve unverified alphanumeric codes, never map them to securities.
+            # Wrong markets and broken response shapes still abort the whole slice.
+            pattern = r"[A-Z0-9]{6}\.(SH|SZ|BJ)"
         if (
             code in frame
             and not frame[code].astype("string").str.fullmatch(pattern, na=False).all()
@@ -226,9 +285,7 @@ def _check(name: str, day: str, frame: pd.DataFrame, params: dict[str, str]) -> 
         if start.isna().any() or (frame.out_date.notna() & (end.isna() | end.lt(start))).any():
             raise DataValidationError("invalid industry membership interval")
     if name == "stk_holdernumber":
-        counts = pd.to_numeric(frame.holder_num, errors="coerce")
-        if not (counts.gt(0) & counts.mod(1).eq(0)).fillna(False).all():
-            raise DataValidationError("invalid holder_num")
+        _missing_holders(frame)
     for col in feed.unique:
         if not frame[col].astype("string").str.fullmatch(r"\S+", na=False).all():
             raise DataValidationError(f"{name}: invalid {col}")
@@ -310,7 +367,13 @@ def _requests(name: str, day: str, code: str | None) -> list[dict[str, str]]:
 
 
 def fetch_observations(
-    client: TushareClient, name: str, day: str, page_size: int, code: str | None = None
+    client: TushareClient,
+    name: str,
+    day: str,
+    page_size: int,
+    code: str | None = None,
+    *,
+    calendar: Mapping[str, bool] | None = None,
 ) -> pd.DataFrame:
     """One logical response version, including duplicate multiplicity, independent of page order."""
     check_scope((name,), code)
@@ -338,7 +401,7 @@ def fetch_observations(
     digest = hashlib.sha256(query.encode())
     for i in order:
         digest.update(b"\n" + rows[i].encode())
-    return (
+    observed = (
         data.iloc[order]
         .reset_index(drop=True)
         .assign(
@@ -351,12 +414,18 @@ def fetch_observations(
             observed_at_utc=datetime.now(UTC).isoformat(),
         )
     )
+    if name in QUALITY_FEEDS:
+        observed["source_quality"] = observation_quality(name, observed, calendar or {})
+    return observed
 
 
-def verify_observations(name: str, frames: Iterator[pd.DataFrame]) -> int:
+def verify_observations(
+    name: str, frames: Iterator[pd.DataFrame], *, calendar: Mapping[str, bool] | None = None
+) -> ObservationAudit:
     """Recheck version runs in physical primary-key order, across scanner batch splits."""
     last: tuple[str, str] | None = None
-    total = ordinal = expected = 0
+    audit = ObservationAudit()
+    ordinal = expected = 0
     digest = hashlib.sha256()
     metadata: tuple[str | int, ...] = ()
     columns: list[str] = []
@@ -367,6 +436,10 @@ def verify_observations(name: str, frames: Iterator[pd.DataFrame]) -> int:
                 or frame[list(META)].isna().any().any()
             ):
                 raise DataValidationError("missing observation fields")
+            if name in QUALITY_FEEDS:
+                audit.record(frame, observation_quality(name, frame, calendar or {}))
+            else:
+                audit.rows += len(frame)
             for (day, version), part in frame.groupby(
                 ["source_date", "source_version"], sort=False
             ):
@@ -390,7 +463,7 @@ def verify_observations(name: str, frames: Iterator[pd.DataFrame]) -> int:
                         not isinstance(columns, list)
                         or columns != sorted(set(columns))
                         or not set(FEEDS[name].columns).issubset(columns)
-                        or set(columns).intersection(META)
+                        or set(columns).intersection(META + QUALITY_COLUMNS)
                         or first.source_query
                         != _json(
                             {
@@ -414,14 +487,16 @@ def verify_observations(name: str, frames: Iterator[pd.DataFrame]) -> int:
                 ) or not all(part[k].eq(v).all() for k, v in zip(META[3:], metadata, strict=True)):
                     raise DataValidationError("mixed observation metadata or invalid ordinal")
                 extra = part.columns.difference([*columns, *META])
+                if name in QUALITY_FEEDS:
+                    extra = extra.drop("source_quality", errors="ignore")
+                    _check(name, day, part[columns], {})
                 if len(extra) and part[extra].notna().any().any():
                     raise DataValidationError("unexpected values outside observation schema")
                 for row in _encoded_rows(part[columns]):
                     digest.update(b"\n" + row.encode())
                 ordinal += len(part)
-                total += len(part)
     except (KeyError, ValueError, TypeError, OverflowError) as error:
         raise DataValidationError(f"{name}: malformed observation") from error
     if last and (ordinal != expected or digest.hexdigest() != last[1]):
         raise DataValidationError("incomplete or altered observation version")
-    return total
+    return audit

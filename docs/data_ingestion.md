@@ -528,6 +528,48 @@ no guaranteed dense date grid: `gaps` is not defined and `--repair-gaps`
 does not reconstruct these feeds. A valid version is not a completeness
 certificate. Do not infer chronology from the lexicographic order of hashes.
 
+**Row quarantine for three observation feeds.** The same monthly Parquet
+partition retains every native row in its original response version. The
+derived `source_quality` flag is **not** a provider column and does not change
+the response digest. It is computed after full pagination. Validation
+rechecks the original query, row count, ordinals, all values (including
+quarantined rows) and the quality decision. Bad request dates, wrong markets,
+missing columns, truncated or overlapping pages still block the slice.
+
+| Feed | Quarantined rows | Not inferred |
+|---|---|---|
+| `stk_holdernumber` | Null `holder_num` → `MISSING_HOLDER_NUM` | Never zero. Non-null values must still be positive integers. |
+| `report_rc` | Six-character uppercase alphanumeric codes on SH/SZ/BJ that are not six digits → `INVALID_SECURITY_IDENTITY` | No mapping to a stock. Other malformed identities still fail validation. |
+| `bak_basic` | Local exchange calendar explicitly closed → `NON_TRADING_DAY` | Not a session, even if the provider returns a full list. |
+
+Before `bak_basic` init/update, populate `trade_cal` in the **same storage
+root** for every calendar date requested, for `data.calendar_exchange`.
+Missing, duplicate or invalid flags fail before the first `bak_basic` request.
+No implicit calendar download, weekday inference or fallback to another
+root. This does not restrict announcement dates on other feeds. To validate
+an older isolated root without its own calendar, use a separate working copy
+with the corresponding verified calendar; do not rewrite the original.
+
+`ParquetDataStore.read_dataset(spec)` returns only usable rows, with
+`source_quarantined_rows` for each version. `source_rows` and
+`source_ordinal` still refer to the full response. Pass
+`include_quarantined=True` to inspect all observations and reasons, including
+days with no usable rows. Neither read projection can be written back as a
+raw response. Direct Parquet scans are raw, **not** the filtered view.
+Older files without flags are reclassified on read; disagreement with
+an existing flag is an error. An identical replay preserves first observation
+time. Revisions do not erase quarantined versions.
+
+`data status` and `rows_written` describe raw storage. A wholly quarantined
+day cannot seed or advance incremental updates or count as a present date.
+For a mixed day valid rows remain readable, but coverage is partial.
+`data validate` reports `valid_with_quarantine` and a warning with row counts,
+reason counts and the first ten affected dates. Exit 0 in this case means
+the raw data passed integrity checks, **not** that all rows or days are
+usable. Inspect the full date list with the audit view. A new response for
+an older rejected day requires an explicit bounded init; installing this
+change does not re-ingest prior failed requests.
+
 Example for an independently authorized pilot (not a scheduled job):
 
 ```bash

@@ -84,7 +84,7 @@ class DataIngestionService:
         if client is not None and api_factory is not None:
             raise ValueError("cannot provide both client and API factory")
         self._settings = settings
-        self._store = store or ParquetDataStore(settings.paths.parquet_store)
+        self._store = store or build_store(None, settings)
         self._client = client
         self._research_client = client
         self._api_factory = api_factory
@@ -337,24 +337,34 @@ class DataIngestionService:
         self, name: str, start: str, end: str, code: str | None
     ) -> DownloadResult:
         empty = written = 0
+        spec = get_dataset_spec(name)
+        days = research_feeds.check_window(name, start, end)
+        calendar = self._store.observation_calendar(spec, start, end)
+        if name == "bak_basic" and set(days).difference(calendar):
+            raise DataValidationError(f"{name}: incomplete trade_cal for {start}..{end}")
+        audit = research_feeds.ObservationAudit()
         try:
-            for day in research_feeds.check_window(name, start, end):
+            for day in days:
                 frame = research_feeds.fetch_observations(
                     self._get_research_client(),
                     name,
                     day,
                     self._settings.data.tushare_page_size,
                     code,
+                    calendar=calendar,
                 )
                 empty += int(frame.empty)
-                written += self._store.write(get_dataset_spec(name), frame)
+                written += self._store.write(spec, frame)
+                if not frame.empty and name in research_feeds.QUALITY_FEEDS:
+                    audit.record(frame, frame.source_quality)
         except TusharePermissionError as error:
             return DownloadResult(name, written, skipped=True, message=str(error))
         return DownloadResult(
             name,
             written,
             skipped=not written,
-            message=f"empty_queries={empty}; raw observations only",
+            message=f"empty_queries={empty}; raw observations only"
+            + (f"; {audit.summary()}" if audit.days else ""),
         )
 
     def _download_dataset(
@@ -1294,4 +1304,7 @@ def iter_report_periods(start_date: str, end_date: str, report_lookback_days: in
 def build_store(root: str | Path | None, settings: AppSettings) -> ParquetDataStore:
     """Build a Parquet store from a CLI override or configured path."""
 
-    return ParquetDataStore(Path(root) if root else settings.paths.parquet_store)
+    return ParquetDataStore(
+        Path(root) if root else settings.paths.parquet_store,
+        calendar_exchange=settings.data.calendar_exchange,
+    )

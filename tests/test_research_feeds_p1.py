@@ -34,6 +34,13 @@ def _offline(monkeypatch):
     monkeypatch.setattr("test_research_feeds.load_settings", lambda _: AppSettings())
 
 
+def _local_calendar(store):
+    store.write(
+        get_dataset_spec("trade_cal"),
+        pd.DataFrame({"exchange": "SSE", "cal_date": [DAY, NEXT], "is_open": 1}),
+    )
+
+
 def _day(name):
     if name in SNAPSHOTS:
         return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
@@ -59,6 +66,8 @@ def _batch(store, name, day, rows):
 @pytest.mark.parametrize("name", P1)
 def test_scope_cold_update_and_permission(setup, name):
     svc, p, store, _ = setup
+    if name == "bak_basic":
+        _local_calendar(store)
     day = _day(name)
     assert name not in DEFAULT_DATASETS
     bad = None if name in SCOPED else CODE
@@ -98,6 +107,8 @@ def test_scope_must_be_one_dataset_and_one_code(setup, name):
 )
 def test_daily_filters_and_rejected_update(setup, name, request_date, response_date):
     svc, p, store, _ = setup
+    if name == "bak_basic":
+        _local_calendar(store)
     code = SCOPED.get(name)
     row = DAILY[name]
     p.pages = [pd.DataFrame([dict(row, **{response_date: day})]) for day in (DAY, NEXT)]
@@ -137,6 +148,8 @@ def test_daily_filters_and_rejected_update(setup, name, request_date, response_d
 )
 def test_daily_missing_column(setup, name, field):
     svc, p, store, _ = setup
+    if name == "bak_basic":
+        _local_calendar(store)
     p.pages = [pd.DataFrame([DAILY[name]]).drop(columns=field)]
     with pytest.raises(DataValidationError):
         svc.init((name,), DAY, DAY, source_code=SCOPED.get(name))
@@ -165,7 +178,7 @@ def test_audit_code_isolation_and_correction(setup):
     assert set(after.end_date) == {"20251231"}
 
 
-@pytest.mark.parametrize("count", [0, -1, 2.5, None])
+@pytest.mark.parametrize("count", [0, -1, 2.5, "invalid"])
 def test_holder_count_must_be_positive_integer(setup, count):
     svc, p, store, _ = setup
     name = "stk_holdernumber"
@@ -177,6 +190,7 @@ def test_holder_count_must_be_positive_integer(setup, count):
 
 def test_permission_failure_does_not_publish_partial_page_set(setup):
     svc, p, store, _ = setup
+    _local_calendar(store)
     name = "bak_basic"
     row = DAILY[name]
     full = pd.DataFrame([row, dict(row, ts_code=OTHER)]).assign(trade_date=NEXT)

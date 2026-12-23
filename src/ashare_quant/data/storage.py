@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from ashare_quant.data import research_feeds
 from ashare_quant.data.bounded_scan import ParquetScan
 from ashare_quant.data.datasets import DATASET_SPECS, DatasetSpec
 from ashare_quant.data.exceptions import DataValidationError
@@ -41,8 +42,9 @@ class DatasetStatus:
 class ParquetDataStore:
     """Read and write canonical raw datasets as partitioned Parquet."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, calendar_exchange: str = "SSE") -> None:
         self.root = root
+        self.calendar_exchange = calendar_exchange
 
     def dataset_dir(self, spec: DatasetSpec) -> Path:
         """Return the root directory for one dataset."""
@@ -54,6 +56,10 @@ class ParquetDataStore:
 
         if frame.empty:
             return 0
+        if spec.name in research_feeds.QUALITY_FEEDS and "source_quarantined_rows" in frame:
+            raise DataValidationError(
+                f"{spec.name}: cannot store a read projection as raw evidence"
+            )
         if spec.name == "share_float":
             frame = prepare_observations(frame)
         self._validate_frame(spec, frame)
@@ -99,8 +105,10 @@ class ParquetDataStore:
         spec: DatasetSpec,
         start_date: str | None = None,
         end_date: str | None = None,
+        *,
+        include_quarantined: bool = False,
     ) -> DataFrame:
-        """Read partition files for a dataset over an optional inclusive date range."""
+        """Read usable rows by default, or the full raw versions for quality audits."""
 
         files = self._dataset_files_for_range(spec, start_date, end_date)
         if not files:
@@ -119,7 +127,29 @@ class ParquetDataStore:
                 frame = frame[frame[spec.date_column] >= start_date]
             if end_date is not None:
                 frame = frame[frame[spec.date_column] <= end_date]
+        if spec.name in research_feeds.QUALITY_FEEDS and not frame.empty:
+            calendar = self.observation_calendar(spec, start_date, end_date)
+            quality = research_feeds.observation_quality(spec.name, frame, calendar)
+            frame = frame.assign(source_quality=quality)
+            frame["source_quarantined_rows"] = (
+                quality.ne("OK").groupby([frame.source_date, frame.source_version]).transform("sum")
+            )
+            if not include_quarantined:
+                frame = frame.loc[quality.eq("OK")]
         return frame.reset_index(drop=True)
+
+    def observation_calendar(
+        self, spec: DatasetSpec, start: str | None = None, end: str | None = None
+    ) -> dict[str, bool]:
+        """Use only this root's configured exchange. Missing is not the same as closed."""
+        if spec.name != "bak_basic":
+            return {}
+        cal = self.read_dataset(DATASET_SPECS["trade_cal"], start, end)
+        cal = cal.loc[cal.exchange.eq(self.calendar_exchange)]
+        flags = pd.to_numeric(cal.is_open, errors="coerce")
+        if cal.cal_date.duplicated().any() or not flags.isin([0, 1]).all():
+            raise DataValidationError(f"bak_basic: invalid trade_cal for {self.calendar_exchange}")
+        return dict(zip(cal.cal_date, flags.eq(1), strict=True))
 
     def present_dates(self, spec: DatasetSpec, start_date: str, end_date: str) -> set[str]:
         """Find observed dates without materializing a full history of security rows."""
@@ -127,6 +157,8 @@ class ParquetDataStore:
         column = spec.date_column
         if column is None:
             raise ValueError(f"{spec.name} has no date column")
+        if spec.name in research_feeds.QUALITY_FEEDS:
+            return self._usable_observation_dates(spec, start_date, end_date)
         files = self._dataset_files_for_range(spec, start_date, end_date)
         scan = ParquetScan(files, spec, [column])
         days: set[str] = set()
@@ -135,8 +167,41 @@ class ParquetDataStore:
                 days.update(day for day in frame[column].unique() if start_date <= day <= end_date)
         return days
 
+    def _usable_observation_dates(
+        self,
+        spec: DatasetSpec,
+        start: str | None = None,
+        end: str | None = None,
+        *,
+        scope: str | None = None,
+    ) -> set[str]:
+        files = self._dataset_files_for_range(spec, start, end)
+        if not files:
+            return set()
+        columns = [
+            "source_date",
+            "source_scope",
+            "source_quality",
+            *research_feeds.QUALITY_FEEDS[spec.name],
+        ]
+        scan = ParquetScan(files, spec, columns)
+        calendar = self.observation_calendar(spec, start, end)
+        dates: set[str] = set()
+        for frame in scan.frames():
+            if start is not None and end is not None:
+                frame = frame.loc[frame.source_date.between(start, end)]
+            if scope is not None:
+                frame = frame.loc[frame.source_scope.eq(scope)]
+            if not frame.empty:
+                quality = research_feeds.observation_quality(spec.name, frame, calendar)
+                dates.update(frame.loc[quality.eq("OK"), "source_date"].unique())
+        return dates
+
     def observation_dates(self, spec: DatasetSpec, scope: str) -> tuple[str | None, str | None]:
         """A different instrument's maximum must never advance this request."""
+        if spec.name in research_feeds.QUALITY_FEEDS:
+            usable = self._usable_observation_dates(spec, scope=scope)
+            return min(usable, default=None), max(usable, default=None)
         columns = ["source_date", "source_scope"]
         files = sorted(self.dataset_dir(spec).glob("year=*/month=*/data.parquet"))
         dates: set[str] = set()
@@ -145,7 +210,7 @@ class ParquetDataStore:
         return (min(dates), max(dates)) if dates else (None, None)
 
     def status(self, spec: DatasetSpec) -> DatasetStatus:
-        """Return row, partition, and date coverage summary."""
+        """Report physical raw inventory, not necessarily usable date coverage."""
 
         files = sorted(self.dataset_dir(spec).glob("**/*.parquet"))
         if not files:
@@ -178,6 +243,8 @@ class ParquetDataStore:
     def max_date(self, spec: DatasetSpec) -> str | None:
         """Return the maximum stored date for an incremental dataset."""
 
+        if spec.name in research_feeds.QUALITY_FEEDS:
+            return self.observation_dates(spec, "ALL")[1]
         if spec.name == "share_float":
             files = self._dataset_files_for_range(spec, None, None)
             rows, _, latest = ParquetScan(files, spec, ["ann_date"]).date_summary()
