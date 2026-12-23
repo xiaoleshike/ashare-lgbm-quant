@@ -13,7 +13,12 @@ import pandas as pd
 
 from ashare_quant.config import AppSettings
 from ashare_quant.data import research_feeds
-from ashare_quant.data.board_feeds import fetch_board_day
+from ashare_quant.data.board_feeds import (
+    check_ths_directory,
+    fetch_board_day,
+    fetch_ths_members,
+    validate_ths_day,
+)
 from ashare_quant.data.datasets import ALL_DATASETS, DEFAULT_DATASETS, DatasetSpec, get_dataset_spec
 from ashare_quant.data.exceptions import (
     DataValidationError,
@@ -23,6 +28,7 @@ from ashare_quant.data.exceptions import (
 )
 from ashare_quant.data.share_float_observations import capture_observations, merge_observations
 from ashare_quant.data.storage import DatasetStatus, ParquetDataStore
+from ashare_quant.data.ths_quarantine import quarantine_members
 from ashare_quant.data.tushare_client import TushareApiFactory, TushareClient, TushareClientConfig
 
 LOGGER = logging.getLogger(__name__)
@@ -41,6 +47,7 @@ class DownloadResult:
     rows_written: int = 0
     skipped: bool = False
     message: str = ""
+    refresh_failed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,9 +131,11 @@ class DataIngestionService:
             research_feeds.check_scope(dataset_names, source_code)
             for research_name in set(dataset_names).intersection(research_feeds.FEEDS):
                 research_feeds.check_window(research_name, start, end)
-        results = []
+        results: list[DownloadResult] = []
         for name in self._with_calendar_first(dataset_names):
-            if name not in research_feeds.FEEDS:
+            if name == "concept_detail" and self._directory_failed(results):
+                results.append(self._blocked_members(end))
+            elif name not in research_feeds.FEEDS:
                 results.append(self._download_dataset(get_dataset_spec(name), start, end))
             elif dataset_names == ALL_DATASETS:
                 results.append(
@@ -172,6 +181,9 @@ class DataIngestionService:
         active = tuple(name for name in dataset_names if name not in unseeded)
         for name in self._with_calendar_first(active):
             spec = get_dataset_spec(name)
+            if name == "concept_detail" and self._directory_failed(results):
+                results.append(self._blocked_members(end))
+                continue
             if name in research_feeds.FEEDS:
                 if dataset_names == ALL_DATASETS:
                     results.append(
@@ -393,7 +405,13 @@ class DataIngestionService:
             return DownloadResult(spec.name, rows_written=rows_written)
         except TusharePermissionError as error:
             LOGGER.warning("dataset skipped for permission error", extra={"dataset": spec.name})
-            return DownloadResult(spec.name, rows_written, skipped=True, message=str(error))
+            return DownloadResult(
+                spec.name,
+                rows_written,
+                skipped=True,
+                message=str(error),
+                refresh_failed=spec.name in {"concept", "concept_detail"},
+            )
 
     def _scan_dataset_gaps(
         self,
@@ -582,6 +600,19 @@ class DataIngestionService:
             return True
         return status.snapshot_age_days < self._settings.data.snapshot_refresh_ttl_days
 
+    @staticmethod
+    def _directory_failed(results: list[DownloadResult]) -> bool:
+        return any(r.dataset == "concept" and r.refresh_failed for r in results)
+
+    @staticmethod
+    def _blocked_members(end_date: str) -> DownloadResult:
+        return DownloadResult(
+            "concept_detail",
+            skipped=True,
+            refresh_failed=True,
+            message=f"ths_index refresh failed; refusing stale directory for {end_date}",
+        )
+
     def _refresh_snapshot(
         self, spec: DatasetSpec, start_date: str, end_date: str
     ) -> DownloadResult:
@@ -598,6 +629,7 @@ class DataIngestionService:
                     spec.name,
                     skipped=True,
                     message="snapshot refresh returned no rows; existing snapshot preserved",
+                    refresh_failed=spec.name in {"concept", "concept_detail"},
                 )
             frame = pd.concat(frames, ignore_index=True).drop_duplicates()
             rows_written = self._store.replace_snapshot(spec, frame)
@@ -621,6 +653,7 @@ class DataIngestionService:
                 spec.name,
                 skipped=True,
                 message=f"{error}; existing snapshot preserved",
+                refresh_failed=spec.name in {"concept", "concept_detail"},
             )
 
     def _download_finance(self, spec: DatasetSpec, start_date: str, end_date: str) -> int:
@@ -726,16 +759,10 @@ class DataIngestionService:
                     raise TushareNoDataError("empty response for ths_index concept directory")
                 if spec.response_row_limit and len(frame) >= spec.response_row_limit:
                     raise DataValidationError("ths_index reached row limit")
-                if (
-                    "ts_code" not in frame
-                    or any(
-                        key in frame and not frame[key].eq(str(value)).fillna(False).all()
-                        for key, value in params.items()
-                    )
-                    or frame.ts_code.duplicated().any()
-                    or not frame.ts_code.astype("string")
-                    .str.fullmatch(r"[0-9]+\.TI", na=False)
-                    .all()
+                check_ths_directory(frame)
+                if any(
+                    key in frame and not frame[key].eq(str(value)).fillna(False).all()
+                    for key, value in params.items()
                 ):
                     raise DataValidationError("invalid ths_index board identity")
             yield frame
@@ -802,19 +829,7 @@ class DataIngestionService:
                 yield pd.concat(parts.values(), ignore_index=True)
             return
         if spec.fetch_mode == "ths_members_snapshot":
-            concept_codes = self._concept_codes(start_date, end_date)
-            for ts_code in concept_codes:
-                frame = self._query(spec, ts_code=ts_code, **params)
-                if frame.empty:
-                    raise TushareNoDataError(f"missing ths_member snapshot for {ts_code}")
-                if (
-                    not set(spec.primary_key).issubset(frame)
-                    or not frame.ts_code.eq(ts_code).fillna(False).all()
-                    or frame.con_code.isna().any()
-                    or frame.con_code.duplicated().any()
-                ):
-                    raise DataValidationError(f"invalid ths_member identity for {ts_code}")
-                yield frame
+            yield self._ths_membership(spec, start_date, end_date)
             return
         if spec.fetch_mode == "board_day":
             for day in self._board_sessions(spec, start_date, end_date):
@@ -1155,7 +1170,11 @@ class DataIngestionService:
         ].astype(str)
         return tuple(open_days.sort_values().unique())
 
-    def _concept_codes(self, start_date: str, end_date: str) -> tuple[str, ...]:
+    def _ths_membership(self, spec: DatasetSpec, start_date: str, end_date: str) -> DataFrame:
+        validate_ths_day(end_date)
+        previous = self._store.read_dataset(spec)
+        if "trade_date" in previous and previous.trade_date.astype(str).gt(end_date).any():
+            raise DataValidationError(f"cannot backdate ths_member snapshot to {end_date}")
         concept_spec = get_dataset_spec("concept")
         concepts = self._store.read_dataset(concept_spec)
         if concepts.empty:
@@ -1163,9 +1182,41 @@ class DataIngestionService:
                 if not frame.empty:
                     self._store.replace_snapshot(concept_spec, frame)
             concepts = self._store.read_dataset(concept_spec)
-        if concepts.empty or "ts_code" not in concepts.columns:
-            return ()
-        return tuple(concepts["ts_code"].dropna().astype(str).sort_values().unique())
+        check_ths_directory(concepts)
+        codes = sorted(concepts.ts_code.astype(str))
+        parts: list[DataFrame] = []
+        gaps: dict[str, str] = {}
+        failure: TushareRequestError | DataValidationError | None = None
+        for index, code in enumerate(codes):
+            try:
+                members = fetch_ths_members(
+                    self._get_client(), spec, end_date, self._settings.data.tushare_page_size, code
+                )
+            except (TushareRequestError, DataValidationError) as error:
+                # Never retain part of a board or keep querying after a request failure.
+                failure = error
+                gaps[code] = (
+                    "INVALID_RESPONSE"
+                    if isinstance(error, DataValidationError)
+                    else "REQUEST_FAILED"
+                )
+                gaps.update(dict.fromkeys(codes[index + 1 :], "NOT_ATTEMPTED"))
+                break
+            if members.empty:
+                gaps[code] = "EMPTY_RESPONSE"
+            else:
+                parts.append(members)
+
+        frame = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=spec.fields)
+        if gaps:
+            path = quarantine_members(self._store.root, end_date, concepts, frame, gaps)
+            detail = f"coverage={len(parts)}/{len(codes)}; quarantine={path}"
+            if failure is not None:
+                raise type(failure)(f"{failure}; {detail}") from failure
+            raise TushareNoDataError(
+                f"missing ths_member snapshot for {','.join(gaps)} on {end_date}; {detail}"
+            )
+        return frame
 
     def _period_end_open_dates(
         self, start_date: str, end_date: str, period: str

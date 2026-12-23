@@ -389,7 +389,7 @@ See also the [Tushare research roadmap](tushare_research_roadmap.md).
 | CLI dataset / Tushare specification | Slice, limits and information boundary |
 |---|---|
 | [ts_index](https://tushare.pro/document/2?doc_id=555), [ts_daily](https://tushare.pro/document/2?doc_id=556), [ts_member](https://tushare.pro/document/2?doc_id=557) | From 20250328, caps 3000/3000/6000. Directory and members around 08:30, bars around 19:00. Historical index names and classification can be **current** metadata. Check each membership count against the dated `item_size`. |
-| [concept = ths_index](https://tushare.pro/document/2?doc_id=259), [concept_detail = ths_member](https://tushare.pro/document/2?doc_id=261), [ths_daily](https://tushare.pro/document/2?doc_id=260) | Keep the two old dataset names. Latest-only A-share concept directory (one request, reject a possible 5000-row truncation) and latest membership by code. Empty member responses prevent partial replacement. Do **not** project that membership into history. Dated bars (3000) include other index types; updates around 19:20 and 21:00. |
+| [concept = ths_index](https://tushare.pro/document/2?doc_id=259), [concept_detail = ths_member](https://tushare.pro/document/2?doc_id=261), [ths_daily](https://tushare.pro/document/2?doc_id=260) | Latest-only A-share concept directory (one request, reject a possible 5000-row truncation) and one membership snapshot by board and requested end date (6000 per page). Do **not** project that membership into history. Dated bars (3000) include other index types; updates around 19:20 and 21:00. |
 | [dc_index](https://tushare.pro/document/2?doc_id=362), [dc_daily](https://tushare.pro/document/2?doc_id=382), [dc_member](https://tushare.pro/document/2?doc_id=363) | Request `idx_type=概念板块` for directory and quotes. Caps 5000/2000/8000. Quotes from 2020, members from 20241220. Require at least one member for each dated concept. No independent constituent total; this does not prove completeness. |
 | [tdx_index](https://tushare.pro/document/2?doc_id=376), [tdx_daily](https://tushare.pro/document/2?doc_id=378), [tdx_member](https://tushare.pro/document/2?doc_id=377) | Caps 1000/3000/3000. Concept directory, all-board quotes (no documented type filter), dated concept members from 20250328. Check against `idx_count`. Use the same day's directory for any concept-only view of quotes. |
 | [ths_hot](https://tushare.pro/document/2?doc_id=320), [dc_hot](https://tushare.pro/document/2?doc_id=321) | Latest daily snapshot only (`is_new=Y`, 2000 rows, around 22:30). THS concept ranking; DC **A-share** popularity and rising lists, not concept ranks. Keep both via the additional `request_hot_type` key. Preserve provider time if present; not intraday history. |
@@ -449,8 +449,46 @@ Review the request count, page boundaries, per-board counts, skips and date
 coverage before any expansion. After acceptance, a separate increment can use
 `data --storage-root .local/board-pilot/raw update --dataset ts_index --dataset ts_daily --dataset ts_member --end-date 20261218 --repair-gaps`
 with the same CLI prefix. Exercise the remaining providers separately before
-canonical opt-in. The two THS snapshots do not take historical date filters;
-use `--refresh-snapshots` with both names when explicitly refreshing them.
+canonical opt-in.
+
+**THS snapshots.** Use `--refresh-snapshots` with both names and an explicit
+`--end-date` for a completed session. The directory is current, not as-of.
+A board-only `ths_member` request can mix many sessions (observed on
+`883300.TI`), so each board is paged with the same `trade_date=end_date`.
+Require the echoed day and board on every row and unique constituent keys
+across pages. Never pick a latest row, combine days or roll back a dated
+snapshot. A full page requires a further request, even for an exact multiple
+of the limit. An empty terminal page must retain the membership schema.
+An empty board prevents replacement of the **whole** membership snapshot.
+Check all boards for empty responses and report the missing codes, date and
+coverage. A malformed response or interrupted page sequence is not evidence
+of an empty board. Never fall back to another date or copy past constituents.
+
+When the directory is known but coverage is incomplete, inspect the path
+reported as `quarantine=` under the selected storage root:
+`_quarantine/ths_member/YYYYMMDD/<manifest-sha256>/`. This is outside both
+canonical dataset directories. It contains the exact directory and the
+successfully paginated, date-checked boards in `directory.parquet` and
+`members.parquet`. The manifest is written last, marks `INCOMPLETE`, hashes
+both files and lists **every** missing board. `EMPTY_RESPONSE` allows probing
+the remaining boards; `INVALID_RESPONSE` or `REQUEST_FAILED` stops the scan
+and the remainder are `NOT_ATTEMPTED`. Never retain pages of a failed board.
+The covered count measures board presence, not proof of per-board counts.
+Repeated identical captures are verified, not overwritten. Neither readers
+nor subsequent refreshes consume the quarantine. Recovery requires a fresh
+complete response and never deletes older diagnostic captures.
+
+The weekly scheduler always requests both refreshes. A failed directory
+refresh blocks membership against the stale directory. With prior data,
+an unsuccessful THS refresh is recorded as `refresh_failed`: continue the
+other datasets, preserve the old file, and fail post-ingestion validation
+and the command (exit 1). Check the run's `data_update.result.datasets`,
+the failed validation stage and the data-quality error log. A cold start
+without a usable prior file or a malformed response can stop ingestion
+immediately. Manual/TTL policy skips and gap-check skips are not failed
+refreshes. Standalone `data validate` checks stored data; it does not attest
+that the last refresh succeeded. The directory and membership files are
+individually atomic, not a single transaction.
 
 `data validate --dataset concept_detail` compares distinct board coverage and
 constituent counts against the stored directory. Read the **warnings** even
@@ -460,9 +498,22 @@ was absent; another 279 board counts differed. The snapshots need not have
 been taken together. These differences are not proof of provider omissions.
 An interrupted snapshot refresh must not publish partial membership, but
 there is no cross-dataset atomic snapshot or independent historical proof.
-Although [ths_member](https://tushare.pro/document/2?doc_id=261) lists a date
-parameter, its description specifies latest membership. Verify historical
-semantics separately before relying on a dated request.
+Legacy snapshots without a date column remain readable with an explicit
+warning. If the column exists, all rows must share one valid YYYYMMDD.
+A dated response does not establish point-in-time availability or turn
+this single-file snapshot into a historical membership series.
+
+**Example: 886109.TI (2026-12-23 investigation).** The service journal
+shows 101 rows on Dec 2 and zero on five subsequent undated requests from
+Dec 6 through Dec 21. A later read-only probe still returned a directory
+count of 101. The dated Sep 9 response matched all 101 codes in the older
+backup, but Sep 10 through Dec 23 returned no rows; the last observed
+[THS daily bar](https://tushare.pro/document/2?doc_id=260) was Oct 9.
+On Dec 22, 394 of 395 directory codes had a bar; only this code was absent.
+The comparison board 886110.TI returned 514 constituents for Dec 22.
+This is a coverage discrepancy, not proof of retirement, a zero count, or
+permission to reduce the required set. Escalate persistent gaps to the
+provider. Recover by refreshing both datasets after the source is corrected.
 
 ### Research observations
 

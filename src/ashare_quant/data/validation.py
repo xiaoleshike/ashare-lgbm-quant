@@ -8,11 +8,12 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import duckdb
 import pandas as pd
 
+from ashare_quant.data.board_feeds import validate_ths_day
 from ashare_quant.data.bounded_scan import (
     ParquetScan,
     append_frame,
@@ -24,6 +25,9 @@ from ashare_quant.data.datasets import DATASET_SPECS, DatasetSpec, get_dataset_s
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.research_feeds import verify_observations
 from ashare_quant.data.storage import ParquetDataStore
+
+if TYPE_CHECKING:
+    from ashare_quant.data.ingestion import DownloadResult
 
 LOGGER = logging.getLogger(__name__)
 ValidationStatus = Literal[
@@ -74,6 +78,7 @@ class DataValidator:
 
     def _scan(self, spec: DatasetSpec) -> ParquetScan:
         quality_columns = {
+            "concept_detail": ("trade_date",),
             "daily": ("open", "high", "low", "close"),
             "stk_limit": ("up_limit", "down_limit"),
             "trade_cal": ("is_open",),
@@ -141,6 +146,8 @@ class DataValidator:
             columns = list(spec.primary_key)
             if spec.date_column:
                 columns.append(spec.date_column)
+            if spec.name == "concept_detail" and "trade_date" in scan.columns:
+                columns.append("trade_date")
             if spec.name == "daily":
                 columns.extend(["ts_code", "trade_date", "open", "high", "low", "close"])
             if spec.name == "stk_limit":
@@ -152,6 +159,7 @@ class DataValidator:
             rows = 0
             key_buckets: set[int] = set()
             member_counts: Counter[str] = Counter()
+            member_days: set[str] = set()
             for frame in scan.frames(columns):
                 if not len(frame):
                     continue
@@ -176,6 +184,8 @@ class DataValidator:
                 rows += len(frame)
                 if spec.name == "concept_detail" and not missing_pk:
                     member_counts.update(frame.ts_code.dropna().astype(str))
+                    if "trade_date" in frame:
+                        member_days.update(frame.trade_date.astype("string").fillna("").unique())
                 if spec.date_column in frame:
                     append_frame(
                         connection,
@@ -210,6 +220,12 @@ class DataValidator:
                 warnings.extend(self._daily_messages(quality))
             if spec.name == "concept_detail" and not errors:
                 warnings.extend(self._concept_warnings(member_counts))
+                if "trade_date" not in scan.columns:
+                    warnings.append("legacy ths_member snapshot: trade_date unverified")
+                elif len(member_days) != 1:
+                    errors.append("ths_member snapshot requires one valid trade_date")
+                else:
+                    validate_ths_day(next(iter(member_days)))
             if spec.name == "stk_limit":
                 limit_errors, limit_warnings = self._limit_messages(quality, connection)
                 errors.extend(limit_errors)
@@ -480,15 +496,34 @@ class DataValidator:
         )
         return [f"missing {count} open trading days from trade_cal; first={preview}"]
 
-    def validate_all(self, dataset_names: tuple[str, ...] | None = None) -> list[ValidationResult]:
-        """Validate selected datasets, or all configured datasets."""
+    def validate_all(
+        self,
+        dataset_names: tuple[str, ...] | None = None,
+        *,
+        downloads: list[DownloadResult] | None = None,
+    ) -> list[ValidationResult]:
+        """Validate stored bytes and, when requested, this invocation's refreshes."""
 
         specs = (
             [get_dataset_spec(name) for name in dataset_names]
             if dataset_names
             else DATASET_SPECS.values()
         )
-        return [self.validate_dataset(spec) for spec in specs]
+        failed = {item.dataset: item.message for item in downloads or () if item.refresh_failed}
+        results = []
+        for spec in specs:
+            result = self.validate_dataset(spec)
+            if spec.name in failed:
+                # A valid prior snapshot cannot certify a failed replacement.
+                result = ValidationResult(
+                    spec.name,
+                    False,
+                    "refresh_failed",
+                    (f"{spec.name}: {failed[spec.name]}", *result.errors),
+                    result.warnings,
+                )
+            results.append(result)
+        return results
 
 
 def _count(connection: duckdb.DuckDBPyConnection, query: str) -> int:

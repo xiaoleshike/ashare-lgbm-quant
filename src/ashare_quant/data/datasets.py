@@ -565,6 +565,8 @@ DATASET_SPECS: dict[str, DatasetSpec] = {
         required_columns=("ts_code", "con_code"),
         partitioning="snapshot",
         fetch_mode="ths_members_snapshot",
+        fields=("ts_code", "con_code", "con_name", "trade_date"),
+        response_row_limit=6000,
     ),
     "ts_index": _board_day("ts_index", 3000, columns=("name", "item_size"), since="20250328"),
     "ts_daily": _board_day("ts_daily", 3000, columns=("close",), since="20250328"),

@@ -407,6 +407,7 @@ class FullDataUpdateScheduler:
                                 "dataset": item.dataset,
                                 "rows_written": item.rows_written,
                                 "skipped": item.skipped,
+                                "refresh_failed": item.refresh_failed,
                                 "message": item.message,
                             }
                             for item in downloads
@@ -414,7 +415,9 @@ class FullDataUpdateScheduler:
                     },
                 )
                 record_stage_start(run, "data_validate")
-                validation = DataValidator(self.raw_store).validate_all(ALL_DATASETS)
+                validation = DataValidator(self.raw_store).validate_all(
+                    ALL_DATASETS, downloads=downloads
+                )
                 append_validation_results(self.settings.paths.data_quality_logs, validation)
                 errors = [
                     error for result in validation if not result.ok for error in result.errors

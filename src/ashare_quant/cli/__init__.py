@@ -1939,8 +1939,13 @@ def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
         print(f"data ingestion failed: {error}", file=sys.stderr)
         return 2
 
-    validation_results = DataValidator(store).validate_all(dataset_names)
+    validation_results = DataValidator(store).validate_all(
+        dataset_names, downloads=download_results
+    )
     append_validation_results(settings.paths.data_quality_logs, validation_results)
+    for validation in validation_results:
+        if validation.status == "refresh_failed":
+            print(validation.errors[0], file=sys.stderr)
     maybe_launch_baostock_previous_day_check(
         settings.data.run_baostock_post_ingestion_check,
         args.config,

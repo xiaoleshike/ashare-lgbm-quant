@@ -322,8 +322,9 @@ def test_weekly_full_update_resolves_trade_cal_and_uses_all_update_controls(
         def __init__(self, raw_store) -> None:
             pass
 
-        def validate_all(self, datasets: tuple[str, ...]) -> list[object]:
+        def validate_all(self, datasets: tuple[str, ...], *, downloads) -> list[object]:
             assert datasets == ALL_DATASETS
+            assert downloads == []
             return []
 
     monkeypatch.setattr(

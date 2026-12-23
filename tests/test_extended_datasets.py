@@ -664,6 +664,7 @@ class SpecialDatasetMockClient:
             return pd.DataFrame(
                 {
                     "ts_code": [params["ts_code"]],
+                    "trade_date": [params["trade_date"]],
                     "con_code": ["000001.SZ"],
                     "con_name": ["one"],
                 }
@@ -740,7 +741,16 @@ def test_special_dataset_fetch_modes_use_current_tushare_parameters(tmp_path, mo
 
     assert ("ths_index", {"exchange": "A", "type": "N"}) in client.calls
     ths_member_calls = [params for endpoint, params in client.calls if endpoint == "ths_member"]
-    assert ths_member_calls == [{"ts_code": "885001.TI"}, {"ts_code": "885002.TI"}]
+    assert ths_member_calls == [
+        {
+            "ts_code": code,
+            "trade_date": "20240215",
+            "fields": "ts_code,con_code,con_name,trade_date",
+            "limit": 6000,
+            "offset": 0,
+        }
+        for code in ["885001.TI", "885002.TI"]
+    ]
     broker_calls = [params for endpoint, params in client.calls if endpoint == "broker_recommend"]
     assert broker_calls == [{"month": "202401"}, {"month": "202402"}]
     cyq_calls = [params for endpoint, params in client.calls if endpoint == "cyq_chips"]

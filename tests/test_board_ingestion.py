@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
@@ -10,12 +14,15 @@ from ashare_quant.config import load_settings
 from ashare_quant.data.datasets import DEFAULT_DATASETS, get_dataset_spec
 from ashare_quant.data.exceptions import (
     DataValidationError,
+    TushareNoDataError,
     TusharePermissionError,
     TushareRequestError,
 )
 from ashare_quant.data.ingestion import DataIngestionService
 from ashare_quant.data.storage import ParquetDataStore
 from ashare_quant.data.validation import DataValidator
+from ashare_quant.orchestration import scheduler
+from ashare_quant.utils.manifest import file_sha256
 
 FIRST = "20250328"
 NEXT = "20250331"
@@ -146,12 +153,212 @@ def test_partial_ths_snapshot_must_not_replace_prior_membership(tmp_path):
     store.write(board, pd.DataFrame(dict(ts_code=codes, name=["one", "two"])))
     old = pd.DataFrame(dict(ts_code=codes, con_code=["000001.SZ", "000002.SZ"]))
     store.write(detail, old)
-    client.query = lambda endpoint, ts_code: (
-        old[old.ts_code == ts_code] if ts_code == codes[0] else pd.DataFrame()
-    )
+    client.query = lambda endpoint, ts_code, **params: old.loc[
+        old.ts_code.eq(ts_code) & (ts_code == codes[0])
+    ].assign(trade_date=params["trade_date"])
     result = svc.update((detail.name,), NEXT, refresh_snapshots=True)
     assert result[0].skipped
+    assert f"missing ths_member snapshot for {codes[1]} on {NEXT}" in result[0].message
     pd.testing.assert_frame_equal(store.read_dataset(detail), old)
+
+
+@pytest.fixture
+def ths_refresh(tmp_path, monkeypatch):
+    settings = load_settings("config/default.yaml")
+    settings.paths.runs = tmp_path / "runs"
+    settings.paths.data_quality_logs = tmp_path / "logs"
+    settings.paths.parquet_store = tmp_path / "raw"
+    settings.data.run_baostock_post_ingestion_check = False
+    store = ParquetDataStore(settings.paths.parquet_store)
+    store.write(
+        get_dataset_spec("trade_cal"),
+        pd.DataFrame(dict(exchange="SSE", cal_date=["20261222", "20261223"], is_open=1)),
+    )
+    codes = ["883300.TI", "886109.TI", "886110.TI"]
+    boards = pd.DataFrame(dict(ts_code=codes, name=["a", "b", "c"], count=[1, 101, 1]))
+    store.write(get_dataset_spec("concept"), boards)
+    store.write(
+        get_dataset_spec("concept_detail"),
+        pd.DataFrame(dict(ts_code=codes, con_code="000001.SZ", trade_date="20261221")),
+    )
+    client = Boards()
+    client.problem = "empty"
+
+    def query(endpoint, **params):
+        client.calls.append((endpoint, params))
+        if endpoint == "ths_index":
+            if client.problem == "directory":
+                raise TushareRequestError("directory unavailable")
+            return boards
+        assert endpoint == "ths_member" and params["trade_date"] == "20261222"
+        code = params["ts_code"]
+        count = 1
+        if code == codes[1]:
+            if client.problem == "timeout":
+                raise TushareRequestError("timeout")
+            count = 0 if client.problem == "empty" else 101
+        return pd.DataFrame(
+            dict(
+                ts_code=code,
+                con_code=[f"{i:06}.SZ" for i in range(2, count + 2)],
+                trade_date=params["trade_date"],
+            )
+        )
+
+    client.query = query
+    monkeypatch.setattr(cli, "load_settings", lambda _: settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda *_: None)
+    monkeypatch.setattr(DataIngestionService, "_get_client", lambda _: client)
+    return settings, store, client
+
+
+@pytest.mark.parametrize("problem", ["empty", "directory", "timeout"])
+def test_forced_cli_refresh_cannot_pass_with_prior_snapshot(ths_refresh, problem, capsys):
+    settings, store, client = ths_refresh
+    client.problem = problem
+    spec = get_dataset_spec("concept_detail")
+    path = store.dataset_dir(spec) / "snapshot=latest/data.parquet"
+    before = path.read_bytes()
+    args = [
+        "data",
+        "update",
+        "--dataset",
+        "concept_detail",
+        "--dataset",
+        "concept",
+        "--end-date",
+        "20261222",
+        "--refresh-snapshots",
+        "--repair-gaps",
+    ]
+    assert cli.main(args) == 1
+    assert path.read_bytes() == before
+    err = capsys.readouterr().err
+    assert "concept_detail" in err
+    if problem == "empty":
+        assert "886109.TI" in err and "coverage=2/3" in err
+        assert client.calls[-1][1]["ts_code"] == "886110.TI"
+    if problem == "directory":
+        assert [e for e, _ in client.calls] == ["ths_index"]
+    events = [
+        json.loads(line)
+        for file in settings.paths.data_quality_logs.rglob("errors.jsonl")
+        for line in file.read_text().splitlines()
+    ]
+    assert any(e["severity"] == "error" and e["dataset"] == spec.name for e in events)
+    client.problem = None
+    assert cli.main(args) == 0
+    saved = store.read_dataset(spec)
+    assert len(saved) == 103 and set(saved.trade_date) == {"20261222"}
+
+
+def test_ths_policy_skip_is_not_an_attempted_refresh_failure(ths_refresh):
+    settings, _, client = ths_refresh
+    settings.data.snapshot_refresh_policy = "manual"
+    assert (
+        cli.main(
+            [
+                "data",
+                "update",
+                "--dataset",
+                "concept_detail",
+                "--end-date",
+                "20261222",
+                "--repair-gaps",
+            ]
+        )
+        == 0
+    )
+    assert client.calls == []
+
+
+def test_ths_quarantine_is_complete_isolated_and_idempotent(ths_refresh):
+    settings, store, client = ths_refresh
+    svc = DataIngestionService(settings, store, client)
+    spec = get_dataset_spec("concept_detail")
+    old = store.read_dataset(spec)
+    root = store.root / "_quarantine/ths_member/20261222"
+    for _ in range(2):
+        (result,) = svc.update((spec.name,), "20261222", refresh_snapshots=True)
+        assert result.refresh_failed and result.rows_written == 0
+        (manifest,) = root.glob("*/manifest.json")
+        assert str(manifest.parent) in result.message
+    info = json.loads(manifest.read_bytes())
+    assert info["status"] == "INCOMPLETE"
+    assert info["trade_date"] == "20261222"
+    assert info["gaps"] == {"886109.TI": "EMPTY_RESPONSE"}
+    assert info["expected_boards"] == 3 and info["covered_boards"] == 2
+    for name in ["members.parquet", "directory.parquet"]:
+        assert file_sha256(manifest.parent / name) == info["files"][name]
+    partial = pd.read_parquet(manifest.parent / "members.parquet")
+    assert set(partial.ts_code) == {"883300.TI", "886110.TI"}
+    assert set(partial.trade_date) == {"20261222"} and len(partial) == info["rows"] == 2
+    pd.testing.assert_frame_equal(store.read_dataset(spec), old)
+    assert store.status(spec).rows == len(old)
+    assert DataValidator(store).validate_dataset(spec).ok
+    (manifest.parent / "members.parquet").write_bytes(b"damaged")
+    with pytest.raises(DataValidationError, match="quarantine"):
+        svc.update((spec.name,), "20261222", refresh_snapshots=True)
+    assert (manifest.parent / "members.parquet").read_bytes() == b"damaged"
+    pd.testing.assert_frame_equal(store.read_dataset(spec), old)
+
+
+def test_ths_quarantine_does_not_treat_interrupted_board_as_empty(ths_refresh):
+    settings, store, client = ths_refresh
+    client.problem = "timeout"
+    svc = DataIngestionService(settings, store, client)
+    (result,) = svc.update(("concept_detail",), "20261222", refresh_snapshots=True)
+    assert result.refresh_failed
+    (manifest,) = (store.root / "_quarantine/ths_member/20261222").glob("*/manifest.json")
+    info = json.loads(manifest.read_bytes())
+    assert info["gaps"] == {"886109.TI": "REQUEST_FAILED", "886110.TI": "NOT_ATTEMPTED"}
+    assert info["rows"] == 1
+
+
+def test_ths_quarantine_refuses_redirection_into_canonical_store(ths_refresh):
+    settings, store, client = ths_refresh
+    spec = get_dataset_spec("concept_detail")
+    (store.root / "_quarantine").symlink_to(store.dataset_dir(spec), target_is_directory=True)
+    with pytest.raises(DataValidationError, match="redirected"):
+        DataIngestionService(settings, store, client).update(
+            (spec.name,), "20261222", refresh_snapshots=True
+        )
+    assert not (store.dataset_dir(spec) / "ths_member").exists()
+
+
+def test_ths_invalid_stored_directory_cannot_shrink_required_set(ths_refresh):
+    settings, store, client = ths_refresh
+    boards = get_dataset_spec("concept")
+    path = store.dataset_dir(boards) / "snapshot=latest/data.parquet"
+    corrupted = pd.read_parquet(path)
+    corrupted.loc[1, "ts_code"] = None
+    corrupted.to_parquet(path, index=False)
+    with pytest.raises(DataValidationError, match="directory"):
+        DataIngestionService(settings, store, client).update(
+            ("concept_detail",), "20261222", refresh_snapshots=True
+        )
+    assert not client.calls
+
+
+def test_full_update_records_missing_ths_board_as_failed(ths_refresh, monkeypatch):
+    settings, store, _ = ths_refresh
+    monkeypatch.setattr(scheduler, "ALL_DATASETS", ("concept", "concept_detail"))
+    result = scheduler.FullDataUpdateScheduler(
+        settings=settings,
+        config_path=Path("config/default.yaml"),
+        raw_store=store,
+        runs_root=settings.paths.runs,
+        lock_path=settings.paths.runs / ".production.lock",
+        now=lambda: datetime(2026, 12, 23, 4, 0, tzinfo=UTC),
+    ).run(invocation_source="systemd_timer")
+    assert result.status == "failed" and result.exit_code == 1
+    assert "886109.TI" in result.error_message and "20261222" in result.error_message
+    manifest = next(settings.paths.runs.glob(f"*/{result.pipeline_run_id}/manifest.json"))
+    run = json.loads(manifest.read_text())
+    assert run["status"] == "failed"
+    assert run["stages"][1]["status"] == "failed"
+    detail = run["stages"][0]["result"]["datasets"][-1]
+    assert detail["refresh_failed"] and detail["rows_written"] == 0
 
 
 def test_initial_ths_mid_snapshot_failure_no_partial_file(tmp_path):
@@ -162,13 +369,144 @@ def test_initial_ths_mid_snapshot_failure_no_partial_file(tmp_path):
             return pd.DataFrame({"ts_code": ["885001.TI", "885002.TI"], "name": ["a", "b"]})
         if p["ts_code"] == "885002.TI":
             raise TushareRequestError("offline timeout")
-        return pd.DataFrame({"ts_code": ["885001.TI"], "con_code": ["000001.SZ"]})
+        return pd.DataFrame(
+            {"ts_code": ["885001.TI"], "con_code": ["000001.SZ"], "trade_date": [FIRST]}
+        )
 
     client.query = query
     with pytest.raises(TushareRequestError, match="offline timeout"):
         svc.init(("concept_detail", "concept"), FIRST, FIRST)
     assert store.status(get_dataset_spec("concept")).rows == 2
     assert not store.status(get_dataset_spec("concept_detail")).exists
+
+
+def test_ths_snapshot_binds_scheduler_cutoff_before_paging(tmp_path):
+    svc, client, store = service(tmp_path)
+    detail = get_dataset_spec("concept_detail")
+    code = "883300.TI"
+    store.write(get_dataset_spec("concept"), pd.DataFrame([{"ts_code": code, "name": "index"}]))
+    store.write(detail, pd.DataFrame([{"ts_code": code, "con_code": "000003.SZ"}]))
+    members = pd.DataFrame(
+        {"ts_code": code, "con_code": ["000001.SZ", "600000.SH"], "trade_date": FIRST}
+    )
+
+    def query(endpoint, **params):
+        client.calls.append((endpoint, params))
+        if "trade_date" not in params:
+            # A board alone returns repeated constituent keys across sessions.
+            return pd.concat([members.assign(trade_date=NEXT), members], ignore_index=True)
+        assert endpoint == "ths_member" and params["ts_code"] == code
+        assert params["trade_date"] == FIRST and params["limit"] == 2
+        assert "trade_date" in params["fields"].split(",")
+        page = members.iloc[params["offset"] : params["offset"] + params["limit"]].copy()
+        page.attrs["has_more"] = len(page) == params["limit"]
+        return page
+
+    client.query = query
+    gap, refresh = svc.update((detail.name,), FIRST, refresh_snapshots=True, repair_gaps=True)
+    assert gap.skipped and "gap detection is not defined" in gap.message
+    assert refresh.rows_written == 2 and not refresh.skipped
+    assert [params["offset"] for _, params in client.calls] == [0, 2]
+    pd.testing.assert_frame_equal(store.read_dataset(detail), members)
+    assert DataValidator(store).validate_dataset(detail).ok
+    with pytest.raises(DataValidationError, match="backdate"):
+        svc.init((detail.name,), "20250327", "20250327")
+    assert len(client.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "wrong_day",
+        "missing_day",
+        "wrong_board",
+        "null",
+        "blank",
+        "repeat",
+        "no_schema",
+        "empty_missing_key",
+        "short",
+    ],
+)
+def test_ths_snapshot_invalid_page_preserves_prior_bytes(tmp_path, problem):
+    svc, client, store = service(tmp_path)
+    spec = get_dataset_spec("concept_detail")
+    code = "883300.TI"
+    store.write(get_dataset_spec("concept"), pd.DataFrame([{"ts_code": code, "name": "index"}]))
+    store.write(spec, pd.DataFrame([{"ts_code": code, "con_code": "000003.SZ"}]))
+    path = store.dataset_dir(spec) / "snapshot=latest/data.parquet"
+    before = path.read_bytes()
+
+    def query(endpoint, **params):
+        if params.get("offset", 0) == 0:
+            return pd.DataFrame(
+                {"ts_code": code, "con_code": ["000001.SZ", "600000.SH"], "trade_date": FIRST}
+            )
+        row = pd.DataFrame([{"ts_code": code, "con_code": "000002.SZ", "trade_date": FIRST}])
+        if problem == "missing_day":
+            return row.drop(columns="trade_date")
+        if problem == "no_schema":
+            return pd.DataFrame()
+        if problem == "empty_missing_key":
+            return row.drop(columns="con_code").head(0)
+        if problem == "short":
+            row.attrs["has_more"] = True
+            return row
+        return row.assign(
+            **{
+                "wrong_day": {"trade_date": NEXT},
+                "wrong_board": {"ts_code": "885001.TI"},
+                "null": {"con_code": None},
+                "blank": {"con_code": "  "},
+                "repeat": {"con_code": "000001.SZ"},
+            }[problem]
+        )
+
+    client.query = query
+    with pytest.raises(DataValidationError):
+        svc.update((spec.name,), FIRST, refresh_snapshots=True)
+    assert path.read_bytes() == before
+
+
+def test_ths_unverified_tail_cannot_publish_full_first_page(tmp_path):
+    svc, client, store = service(tmp_path)
+    spec = get_dataset_spec("concept_detail")
+    code = "883300.TI"
+    store.write(get_dataset_spec("concept"), pd.DataFrame([{"ts_code": code, "name": "index"}]))
+
+    def query(endpoint, **params):
+        if params["offset"]:
+            raise TushareNoDataError("no data")
+        return pd.DataFrame(
+            {"ts_code": code, "con_code": ["000001.SZ", "600000.SH"], "trade_date": FIRST}
+        )
+
+    client.query = query
+    with pytest.raises(TushareNoDataError):
+        svc.init((spec.name,), FIRST, FIRST)
+    assert not store.status(spec).exists
+    (manifest,) = (store.root / "_quarantine/ths_member" / FIRST).glob("*/manifest.json")
+    info = json.loads(manifest.read_bytes())
+    assert info["covered_boards"] == info["rows"] == 0
+    assert info["gaps"] == {code: "REQUEST_FAILED"}
+    assert pd.read_parquet(manifest.parent / "members.parquet").empty
+
+
+@pytest.mark.parametrize("days", [[FIRST, NEXT], ["20250230"] * 2, [None, None], [FIRST, None]])
+def test_ths_snapshot_rejects_mixed_or_invalid_dates_on_readback(tmp_path, days):
+    _, _, store = service(tmp_path)
+    spec = get_dataset_spec("concept_detail")
+    store.write(
+        spec,
+        pd.DataFrame(
+            {
+                "ts_code": ["883300.TI", "885001.TI"],
+                "con_code": ["000001.SZ", "000002.SZ"],
+                "trade_date": days,
+            }
+        ),
+    )
+    assert not DataValidator(store).validate_dataset(spec).ok
 
 
 @pytest.mark.parametrize("name", ["ts_daily", "concept", "concept_detail"])
@@ -209,6 +547,7 @@ def test_latest_ths_counts_are_diagnostics_not_historical_membership(tmp_path):
     assert result.ok
     assert "missing_boards=1 sample=['885002.TI']" in result.warnings[0]
     assert "extra_boards=1 count_differences=1" in result.warnings[0]
+    assert "legacy ths_member snapshot: trade_date unverified" in result.warnings
 
 
 def test_cli_incremental_uses_real_store_and_offline_client(tmp_path, monkeypatch):
