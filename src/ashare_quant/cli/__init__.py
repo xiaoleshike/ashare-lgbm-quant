@@ -1123,6 +1123,22 @@ def add_monitor_parser(
         "monitor", help="Inspect immutable production and paper-trading artifacts."
     )
     commands = parser.add_subparsers(dest="monitor_command", required=True)
+    compare = commands.add_parser(
+        "historical-label-compare", help="Compare one sealed H60 batch in research isolation."
+    )
+    for name in (
+        "as-of",
+        "run-id",
+        "receipt-sha256",
+        "observation-manifest-sha256",
+        "release-version",
+    ):
+        compare.add_argument(f"--{name}", required=True)
+    check = commands.add_parser(
+        "historical-label-validate", help="Reconstruct a pinned retrospective H60 comparison."
+    )
+    check.add_argument("--artifact", required=True, type=Path)
+    check.add_argument("--manifest-sha256", required=True)
     supplement = commands.add_parser(
         "historical-supplement",
         help="Append an isolated retrospective diagnostic for a sealed failure.",
@@ -3784,6 +3800,43 @@ def run_monitor_command(args: argparse.Namespace) -> int:
 
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
+    if args.monitor_command in {"historical-label-compare", "historical-label-validate"}:
+        from ashare_quant.models.shadow.storage import file_sha256
+        from ashare_quant.monitoring.historical_label_sources import LabelPins
+        from ashare_quant.monitoring.historical_labels import (
+            publish_comparison,
+            validate_comparison,
+        )
+
+        config = Path(effective_config_path(args.config))
+        try:
+            if args.monitor_command == "historical-label-validate":
+                validate_comparison(settings, config, args.artifact, args.manifest_sha256)
+                print(json.dumps({"artifact": str(args.artifact), "validation": "PASS"}))
+            else:
+                request = LabelPins(
+                    args.as_of,
+                    args.run_id,
+                    args.receipt_sha256,
+                    args.observation_manifest_sha256,
+                    args.release_version,
+                )
+                output = publish_comparison(settings, config, request)
+                print(
+                    json.dumps(
+                        {
+                            "artifact": str(output.resolve()),
+                            "manifest_sha256": file_sha256(output / "manifest.json"),
+                        }
+                    )
+                )
+        except ProductionLockError as error:
+            print(str(error), file=sys.stderr)
+            return 3
+        except (DataValidationError, OSError, ValueError, KeyError, TypeError) as error:
+            print(f"historical label comparison failed: {error}", file=sys.stderr)
+            return 2
+        return 0
     if args.monitor_command in {"historical-supplement", "historical-supplement-validate"}:
         from ashare_quant.models.shadow.storage import file_sha256
         from ashare_quant.monitoring.historical_supplement import (

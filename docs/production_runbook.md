@@ -325,3 +325,48 @@ implementation and fixture acceptance do not certify old Paper accounts, rewrite
 historical features, backfill all observations, or authorize model selection using
 prospective observations. Any historical repair must retain its parent artifacts
 and use separately identified derived outputs.
+
+### Isolated historical label comparison
+
+`historical_label_comparison_v1` is a retrospective research product, not an
+observation repair or a second source of training data. It is never called by the
+scheduler. It does not change the production label policy. Use only with separate
+authorization for the exact mature cohort, outside the production writer window.
+
+1. Inspect `monitor historical-label-compare --help`. Supply the original config,
+   `--as-of` (maturity cutoff), `--run-id` and `--receipt-sha256` of the sealed
+   production closed loop, `--observation-manifest-sha256` of the primary frozen
+   observation batch, and `--release-version` (logical digest, not file hash)
+   from that receipt's successful features build. No automatic release selection.
+2. V1 supports one H60 signal cohort ending exactly on the cutoff, no backlog,
+   62 verified sessions, original quoted-reference policy, and an ordinary
+   single-session feature build using a release effective by the cutoff through
+   the prior session. A same-close emergency permit is not a label authorization.
+   Empty, mixed or incompatible batches cannot produce a comparison.
+3. Under the configured production snapshot lock, revalidate the production
+   publication, screening qualifications and original observation including its
+   frozen source replay. Verify all prior release sessions against its parent
+   and the cutoff cross-section against the receipt. A missing or revised
+   cutoff input blocks capture; never substitute new raw history. Check original
+   factor and quoted-price identities for the entire frozen observation scope.
+4. The original and alternative chains use the same dates, securities, benchmark,
+   prices, tradability and exclusion precedence. Apply whole verified histories
+   and check all quote links. Rebuild and rerank the **entire frozen signal
+   population** before projection; this need not include every listed security.
+   Only adjustment conflicts may become available. Existing valid values and
+   ranks can also change. Inspect the full difference, not just recovered keys.
+5. Pass the exact returned `--artifact` and `--manifest-sha256` to
+   `monitor historical-label-validate`. Validation reloads the pinned observation,
+   receipt, configuration and version, uses the frozen cutoff quotes without live
+   raw or active pointer reads, and reproduces every table and the summary. V1
+   requires the same producer fingerprint. Retain the producer sources; future
+   compatibility requires explicit review and equivalent reconstruction.
+
+The immutable output is under `reports/research_historical_labels/`. Count
+`cross_section.parquet` by security; use `prediction_links.parquet` for model
+counts. The latter retains original observation IDs, **not** new observations.
+`cutoff_quotes.parquet` freezes the independently verified final session.
+The staged manifest binds these tables, `summary.json`, original source pins and
+implementation. Never append candidate rows to the original observations or
+substitute these labels in monitoring, training, trading or promotion. Later
+knowledge of a revision does not establish it was available on the signal date.
