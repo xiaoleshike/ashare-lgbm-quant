@@ -21,6 +21,7 @@ from ashare_quant.monitoring.alerts.storage import (
     write_alert_build,
 )
 from ashare_quant.monitoring.current_drift import build_current_drift
+from ashare_quant.monitoring.drift_context import build_drift_context
 from ashare_quant.monitoring.health import build_health_metrics
 from ashare_quant.monitoring.performance.schemas import PerformanceBuild
 from ashare_quant.monitoring.performance.service import (
@@ -77,8 +78,12 @@ class MonitoringService:
             config_path=self.config_path,
             include_historical_drift=not self.current_drift,
         )
+        context = None
         if self.current_drift:
             drift = build_current_drift(self.settings, sources, predictions, self.reports_root)
+            context = build_drift_context(
+                self.settings, self.reports_root, sources, predictions, drift
+            )
             sources = replace(
                 sources,
                 drift_reference=drift,
@@ -123,6 +128,9 @@ class MonitoringService:
             },
             **{f"paper:{k}": v for k, v in paper_hashes.items()},
         }
+        if context is not None:
+            summary["drift_context"] = context
+            all_hashes["drift_context"] = _payload_hash(context)
         aggregate_hash = _payload_hash(all_hashes)
         champion_assignment = _champion_assignment(
             self.settings.paths.models,

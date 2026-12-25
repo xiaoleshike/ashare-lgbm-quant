@@ -287,6 +287,39 @@ Historical diagnostics remain historical: stale references do not produce curren
 threshold measurements. Missing/invalid measurement inputs fail the monitoring
 stage instead of falling back to an old PSI value.
 
+### Reading auxiliary drift diagnostics
+
+For current drift only, inspect `model_monitor/<date>/monitor_summary.json`
+(`drift_context`), also summarized in `monitor_report.md`. Its digest is bound
+into the monitor manifest. This is **not** a replacement alert, health metric,
+retraining input or suppression rule. A historical supplement never seeds the pool.
+
+- Take the most recent 20 eligible **prior** sessions among 30 actual exchange
+  sessions (require an unbroken calendar). Use only successful production
+  publications and sealed monitor receipts before the next exchange open
+  (09:30 Shanghai), with the same model, ordered features and fixed reference.
+  Check the dated prediction keys, source hashes and measurement bytes.
+  Inspect `history`, `excluded` and `sessions`; a missing report or incompatible
+  scope is not a quiet observation. Insufficient history is `WARMUP`; calendar
+  gaps and invalid evidence disable the auxiliary conclusion, not fixed alerts.
+- For continuous features fit the same bins to the prior pooled stock-session
+  observations only. Compare today's PSI, KS and missingness to that pool.
+  For interpretation apply the configured severity boundaries per feature:
+  three consecutive fixed critical days imply `PERSISTENT_FIXED_DRIFT`
+  (possibly already absorbed by the rolling pool). Two fixed normal days then
+  a critical reading against both references imply `POSSIBLE_SHORT_SHOCK`.
+  Neither proves cause or recovery. A missing recent session or undefined KS
+  gives `INDETERMINATE`. Review the fixed and rolling levels separately.
+- For `cs_rank_positive_ret_ratio_*d` do not interpret binned PSI as a change
+  in the underlying return ratio. Verify average percentile ranks within each
+  frozen sample. Report ordered tie counts, largest group, missing mass and
+  probability of equal ranks in two independent draws. Compare tie distributions
+  using the integral of absolute quantile differences at their block midpoints
+  (rank minus 1/(2n)), without bins, jitter or smoothing. This distance is in
+  percentile units; compare its median to prior sessions with the historical
+  pair median, not a PSI threshold. Identical tie profiles can mask different
+  underlying values. No inference of direction or exact positive-day counts.
+
 These changes take effect on a subsequent authorized production invocation. Source
 implementation and fixture acceptance do not certify old Paper accounts, rewrite
 historical features, backfill all observations, or authorize model selection using

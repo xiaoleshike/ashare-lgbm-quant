@@ -79,6 +79,13 @@ def test_monitoring_current_drift_uses_frozen_keys_and_rejects_absent_feature_ro
     result = service.run(AS_OF)
     health = json.loads((result.output_dir / "health.json").read_text())
     assert health["drift_reference"]["status"] == "WARMUP"
+    summary = json.loads((result.output_dir / "monitor_summary.json").read_text())
+    assert summary["drift_context"]["status"] == "WARMUP"
+    assert summary["drift_context"]["diagnostic_only"]
+    assert "drift_context" not in health
+    manifest = json.loads((result.output_dir / "manifest.json").read_text())
+    assert "drift_context" in manifest["source_artifact_hashes"]
+    assert "Alerts still use the fixed" in (result.output_dir / "monitor_report.md").read_text()
     reference = next((tmp_path / "reports/current_drift/references").glob("*/sample.parquet"))
     sample = pd.read_parquet(reference)
     assert set(sample.ts_code) == {"000001.SZ", "000002.SZ"}

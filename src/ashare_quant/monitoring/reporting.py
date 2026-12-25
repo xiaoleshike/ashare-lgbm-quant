@@ -90,4 +90,36 @@ def render_monitor_report(summary: dict[str, Any]) -> str:
             "",
         ]
     )
+    if context := summary.get("drift_context"):
+        lines.extend(
+            [
+                "## Historical drift context (diagnostic only)",
+                "",
+                f"- Status: {context['status']}; sealed history: "
+                f"{len(context['history'])}/{context['required_sessions']}",
+                f"- Excluded sessions: {len(context['excluded'])}",
+                "- Alerts still use the fixed deployment reference.",
+            ]
+        )
+        for row in context.get("features", []):
+            lines.append(
+                f"- {row['feature']}: {row['interpretation']} "
+                f"(fixed: {', '.join(row['fixed_levels'])}; rolling: {row['rolling_level']})"
+            )
+        for row in context.get("rank_diagnostics", []):
+            lines.append(
+                f"- {row['feature']}: tie structure only ({row['status']}); "
+                "do not infer a change in underlying returns from binned PSI."
+            )
+            if "fixed_distance" in row:
+                lines.append(
+                    f"  Distinct ranks: {row['current']['distinct']}; "
+                    f"largest group: {row['current']['largest_group_share']:.2%}; "
+                    f"fixed distance: {row['fixed_distance']:.5f}."
+                )
+            if row["status"] == "READY":
+                lines.append(
+                    f"  Median distance to past sessions: {row['median_distance_to_history']:.5f}; "
+                    f"historical pair median: {row['median_prior_pair_distance']:.5f}."
+                )
     return "\n".join(lines)
