@@ -15,11 +15,12 @@ their failures are recorded as warnings and do not alter Champion candidates or 
 run publishes `reports/YYYYMMDD/closed_loop_manifest.json` with component run IDs, durations,
 artifact hashes, and warnings.
 
-Standalone operational checks remain available:
+Use read-only checks after a sealed run. Performance validation rebuilds the inputs;
+`valid=True` alone does not establish that a monitor was published. Check `exists`
+and the original component statuses separately.
 
 ```bash
-ashare-quant --config config/default.yaml monitor run --as-of YYYYMMDD
-ashare-quant --config config/default.yaml research-agent generate --as-of YYYYMMDD
+ashare-quant --config config/default.yaml monitor performance-validate --as-of YYYYMMDD
 ashare-quant --config config/default.yaml governance status
 ashare-quant --config config/default.yaml governance validate-production
 ```
@@ -36,19 +37,47 @@ reports/governance/YYYYMMDD/
 
 ## Scheduler Guidance
 
-Recommended Asia/Shanghai schedule:
+The [production timer](production_scheduler.md) targets weekdays at 19:30 Asia/Shanghai.
+Monitoring and Research Agent publication belong to the integrated run. Do not schedule
+standalone retries of `monitor run` or `research-agent generate` on sealed days: even a
+missing optional output is protected. Do not add automatic promotion or rollback timers.
 
-```text
-18:30  pipeline production
-19:00  monitor run --as-of resolved completed session
-19:15  research-agent generate --as-of resolved completed session
-Weekly governance validate-production
-Weekly governance validate-recovery
+### Retrospective monitoring after a failed observation
+
+An operator may separately authorize a **diagnostic supplement**, never a replay of
+production, selection, Paper orders, retraining or Research Agent generation.
+Use the following help commands to inspect the two interfaces:
+
+```bash
+.venv/bin/ashare-quant --config config/default.yaml monitor historical-supplement --help
+.venv/bin/ashare-quant --config config/default.yaml monitor historical-supplement-validate --help
 ```
 
-The standalone 19:00 and 19:15 jobs are idempotent verification/retry opportunities. Do not add
-automatic promotion or rollback timers. Use the existing production lock for the integrated daily
-pipeline and do not add a second lock implementation.
+1. Verify the dated production summary and run. Require a valid seal, successful feature,
+   Paper and Shadow stages, failed observation and monitoring stages without outputs, and
+   no dated live monitor directory. Keep the original warnings. Complete the separately
+   authorized [observation recovery](shadow_publication_qualification.md) first.
+2. Use the original configuration and provide `--as-of`, `--run-id`, `--receipt-sha256`
+   (the original `closed_loop/<run_id>/manifest.json`) and `--observation-manifest-sha256`
+   (the recovered primary observation for this exact cutoff). The v2 batch must cover
+   all mature rows with zero backlog. A same-day backlog supplement is **not** a replacement.
+   Run outside the production window: both operations hold the configured shared snapshot
+   lock and rebuild cumulative performance. Never remove the lock to make progress.
+3. Creation requires the sealed feature generation to still be current, a prior immutable
+   deployment reference and exactly one dated NAV per configured account. Only the registered
+   features of frozen prediction keys are captured. A matching feature manifest is not proof
+   that the historical monitor ran or that its input bytes were independently sealed then.
+4. Retain the returned path and manifest SHA-256. Pass them as `--artifact` and
+   `--manifest-sha256` to the separate validator. It rebuilds the result using the pinned
+   feature sample even after the live feature generation advances. It rechecks the seal,
+   original configuration, observation history and timing, reference, and Paper ledgers
+   through the cutoff. Child file hashes alone do not establish validity.
+
+Outputs are content-addressed under `reports/historical_monitor_supplements/`.
+`summary.json`, `health.json`, `performance.json`, `portfolios.json`, `thresholds.json`
+and the feature sample are retrospective only. Threshold hits are not lifecycle events.
+No live drift reference or measurement, alert history, monitor ID, production status,
+governance evidence or execution authority is created or replaced.
 
 ## Model Lifecycle
 

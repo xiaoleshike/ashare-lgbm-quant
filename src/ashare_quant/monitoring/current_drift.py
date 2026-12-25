@@ -32,6 +32,22 @@ def build_current_drift(
     reports_root: Path,
 ) -> dict[str, Any]:
     """Capture only current frozen prediction keys; never load labels or fit models."""
+    frame, features = load_current_sample(settings, sources, predictions)
+    return measure_current_drift(
+        frame,
+        features=features,
+        model_id=sources.model_id,
+        feature_hash=sources.feature_hash,
+        as_of=sources.as_of,
+        root=reports_root / "current_drift",
+        source_hashes=sources.source_hashes,
+    )
+
+
+def load_current_sample(
+    settings: AppSettings, sources: MonitoringSources, predictions: pd.DataFrame
+) -> tuple[pd.DataFrame, tuple[str, ...]]:
+    """Project the registered features without publishing a reference or measurement."""
     records = [
         r
         for r in ModelRegistry(settings.paths.models).list_models()
@@ -65,15 +81,7 @@ def build_current_drift(
         or frame.duplicated(["trade_date", "ts_code"]).any()
     ):
         raise DataValidationError("current drift key coverage mismatch")
-    return measure_current_drift(
-        frame.drop(columns="source_key"),
-        features=features,
-        model_id=sources.model_id,
-        feature_hash=digest,
-        as_of=sources.as_of,
-        root=reports_root / "current_drift",
-        source_hashes=sources.source_hashes,
-    )
+    return frame.drop(columns="source_key"), features
 
 
 def measure_current_drift(
@@ -116,20 +124,8 @@ def measure_current_drift(
         )
     reread, _ = _read_sample(current_dir)
     pd.testing.assert_frame_equal(current, reread, check_dtype=False)
-    per_feature: list[dict[str, Any]] = []
-    for feature in features:
-        left = pd.to_numeric(reference[feature], errors="coerce")
-        right = pd.to_numeric(current[feature], errors="coerce")
-        edges = fit_psi_edges(left, 10)
-        per_feature.append(
-            {
-                "feature": feature,
-                "psi": population_stability_index(left, right, edges),
-                "ks": ks_statistic(left, right),
-                "missing_ratio_delta": float(right.isna().mean() - left.isna().mean()),
-            }
-        )
     return {
+        **compare_samples(reference, current, features),
         "implementation": "frozen_deployment_reference_v1",
         "status": "WARMUP" if reference_manifest["as_of"] == as_of else "CURRENT",
         "reference_kind": "deployment_monitoring_reference",
@@ -145,6 +141,27 @@ def measure_current_drift(
             "reference_sample": file_sha256(reference_dir / "sample.parquet"),
             "measurement_sample": file_sha256(current_dir / "sample.parquet"),
         },
+    }
+
+
+def compare_samples(
+    reference: pd.DataFrame, current: pd.DataFrame, features: tuple[str, ...]
+) -> dict[str, Any]:
+    """Use exactly the same deployment statistics for live and retrospective reports."""
+    per_feature: list[dict[str, Any]] = []
+    for feature in features:
+        left = pd.to_numeric(reference[feature], errors="coerce")
+        right = pd.to_numeric(current[feature], errors="coerce")
+        edges = fit_psi_edges(left, 10)
+        per_feature.append(
+            {
+                "feature": feature,
+                "psi": population_stability_index(left, right, edges),
+                "ks": ks_statistic(left, right),
+                "missing_ratio_delta": float(right.isna().mean() - left.isna().mean()),
+            }
+        )
+    return {
         "metrics": {
             "maximum_feature_psi": max(r["psi"] for r in per_feature),
             "maximum_feature_ks": max(

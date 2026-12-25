@@ -1123,6 +1123,19 @@ def add_monitor_parser(
         "monitor", help="Inspect immutable production and paper-trading artifacts."
     )
     commands = parser.add_subparsers(dest="monitor_command", required=True)
+    supplement = commands.add_parser(
+        "historical-supplement",
+        help="Append an isolated retrospective diagnostic for a sealed failure.",
+    )
+    supplement.add_argument("--as-of", required=True)
+    supplement.add_argument("--run-id", required=True)
+    supplement.add_argument("--receipt-sha256", required=True)
+    supplement.add_argument("--observation-manifest-sha256", required=True)
+    verify = commands.add_parser(
+        "historical-supplement-validate", help="Independently rebuild a retrospective diagnostic."
+    )
+    verify.add_argument("--artifact", required=True, type=Path)
+    verify.add_argument("--manifest-sha256", required=True)
     recovery = commands.add_parser(
         "observation-recovery", help="Preview or append one reviewed Shadow observation batch."
     )
@@ -3771,6 +3784,39 @@ def run_monitor_command(args: argparse.Namespace) -> int:
 
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
+    if args.monitor_command in {"historical-supplement", "historical-supplement-validate"}:
+        from ashare_quant.models.shadow.storage import file_sha256
+        from ashare_quant.monitoring.historical_supplement import (
+            RecoveryInputs,
+            publish_supplement,
+            validate_supplement,
+        )
+
+        config = Path(effective_config_path(args.config))
+        try:
+            if args.monitor_command == "historical-supplement-validate":
+                validate_supplement(settings, config, args.artifact, args.manifest_sha256)
+                print(json.dumps({"artifact": str(args.artifact), "validation": "PASS"}))
+            else:
+                pins = RecoveryInputs(
+                    args.as_of, args.run_id, args.receipt_sha256, args.observation_manifest_sha256
+                )
+                path = publish_supplement(settings, config, pins)
+                print(
+                    json.dumps(
+                        {
+                            "artifact": str(path.resolve()),
+                            "manifest_sha256": file_sha256(path / "manifest.json"),
+                        }
+                    )
+                )
+        except ProductionLockError as error:
+            print(str(error), file=sys.stderr)
+            return 3
+        except (DataValidationError, OSError, ValueError, KeyError, TypeError) as error:
+            print(f"historical monitor supplement failed: {error}", file=sys.stderr)
+            return 2
+        return 0
     if args.monitor_command == "observation-recovery":
         try:
             recovery_result = PerformanceObservationService(
