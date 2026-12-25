@@ -14,7 +14,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from ashare_quant.config.settings import AppSettings
-from ashare_quant.data.datasets import ALL_DATASETS, get_dataset_spec
+from ashare_quant.data.datasets import ALL_DATASETS
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.ingestion import DataIngestionService
 from ashare_quant.data.quality_logging import append_validation_results
@@ -38,6 +38,7 @@ from ashare_quant.orchestration.run_manifest import (
     record_stage_start,
     update_run_status,
 )
+from ashare_quant.orchestration.session_calendar import calendar_flags as calendar_flags
 from ashare_quant.utils.manifest import atomic_write_json
 
 type SchedulerStatus = Literal["success", "failed", "skipped"]
@@ -518,23 +519,6 @@ def latest_completed_trading_date(
     while not _require_flag(flags, cutoff_date.strftime("%Y%m%d")):
         cutoff_date -= timedelta(days=1)
     return cutoff_date.strftime("%Y%m%d")
-
-
-def calendar_flags(
-    store: ParquetDataStore, exchange: str, start: str | None, end: str
-) -> dict[str, bool | None]:
-    """Retain explicit closures separately from missing, duplicate or invalid evidence."""
-    calendar = store.read_dataset(get_dataset_spec("trade_cal"), start_date=start, end_date=end)
-    if not {"exchange", "cal_date", "is_open"}.issubset(calendar.columns):
-        return {}
-    selected = calendar.loc[calendar["exchange"].eq(exchange), ["cal_date", "is_open"]]
-    flags: dict[str, bool | None] = {}
-    for day, value in selected.itertuples(index=False, name=None):
-        token = str(value)
-        flags[day] = (
-            None if day in flags or token not in {"0", "1", "0.0", "1.0"} else token in {"1", "1.0"}
-        )
-    return flags
 
 
 def _require_flag(flags: dict[str, bool | None], day: str) -> bool:

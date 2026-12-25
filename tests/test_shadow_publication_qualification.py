@@ -22,7 +22,7 @@ from ashare_quant.models.shadow.schemas import ReadinessResult
 from ashare_quant.models.shadow.storage import canonical_payload_hash as digest
 from ashare_quant.models.shadow.storage import file_sha256, logical_prediction_hash
 from ashare_quant.monitoring.performance_observation.validation import load_shadow_sources
-from ashare_quant.orchestration import production, run_manifest
+from ashare_quant.orchestration import production, run_manifest, shadow_qualification
 from ashare_quant.orchestration.lock import ProductionLockError, production_lock
 from ashare_quant.orchestration.publication import guard_publication
 from ashare_quant.orchestration.publication_incidents import register_incident
@@ -31,6 +31,9 @@ from ashare_quant.utils.manifest import atomic_write_json
 
 DAY = "20240105"
 APPROVAL = "APPROVE_SHADOW_FOR_OBSERVATION"
+ORIGINAL_PRODUCER = "65def8c041b0beea48059fd4fda8964b86c0716c5abbe78c98a5958ca12707c7"
+C4_PRODUCER = "37751525d048d342ae17b46de581e156e6fe54727e6b2363d83ed68c33feee35"
+FULL_UPDATE_PRODUCER = "9783b30369848862e45c273935ca88e313ce1f4d29b5f75cc39af3e08244a15a"
 
 
 def read(path):
@@ -313,8 +316,132 @@ def test_unsupported_implementation_rejected_even_with_new_id(tmp_path, monkeypa
     m["artifact_id"] = m["artifact_type"] + "_" + payload_hash(m["logical_identity"])[:24]
     other = p.rename(p.with_name(m["artifact_id"]))
     atomic_write_json(other / "manifest.json", m)
-    with pytest.raises(DataValidationError, match="RECONSTRUCTION_MISMATCH"):
+    with pytest.raises(DataValidationError, match="unsupported qualification producer"):
         validate_qualification(s, other)
+
+
+def test_self_consistent_unknown_producer_rejected_at_both_layers(tmp_path, monkeypatch):
+    s, incident = fixture(tmp_path, monkeypatch)
+    with monkeypatch.context() as producer_patch:
+        producer_patch.setattr(shadow_qualification, "_producer", lambda: "e" * 64)
+        p = propose(s, incident, pin(incident))
+        a = review(s, p, pin(p), {"decisions": [decision(p)]})
+    for path in (p, a):
+        with pytest.raises(DataValidationError, match="unsupported qualification producer"):
+            validate_qualification(s, path)
+
+
+@pytest.mark.parametrize("producer_hash", [ORIGINAL_PRODUCER, C4_PRODUCER, FULL_UPDATE_PRODUCER])
+def test_legacy_qualification_retains_signed_identity(tmp_path, monkeypatch, producer_hash):
+    s, incident = fixture(tmp_path, monkeypatch)
+    # Produce a complete synthetic pair, including historical proposal and decision hashes.
+    with monkeypatch.context() as producer_patch:
+        producer_patch.setattr(shadow_qualification, "_producer", lambda: producer_hash)
+        p = propose(s, incident, pin(incident))
+        a = review(s, p, pin(p), {"decisions": [decision(p)]})
+    before = {path: file_sha256(path) for obj in (p, a) for path in obj.iterdir()}
+    signed = read(a / "summary.json")
+    assert validate_qualification(s, a) == signed
+    assert signed["qualified_for_observation"] and not signed["execution_authorized"]
+    current = propose(s, incident, pin(incident))
+    facts = read(current / "proposal.json")
+    assert facts["implementation_hash"] == shadow_qualification._producer() != producer_hash
+    assert facts["proposal_hash"] != signed["proposal_hash"]
+    with pytest.raises(DataValidationError, match="WRONG_PROPOSAL"):
+        review(s, current, pin(current), {"decisions": [decision(p)]})
+    assert all(file_sha256(path) == digest for path, digest in before.items())
+
+
+def test_qualification_depends_on_calendar_not_unrelated_scheduler_edits(monkeypatch):
+    current = shadow_qualification._producer()
+    actual = shadow_qualification.file_hash
+
+    def simulate_change(filename):
+        monkeypatch.setattr(
+            shadow_qualification,
+            "file_hash",
+            lambda p: "a" * 64 if p.name == filename else actual(p),
+        )
+        return shadow_qualification._producer()
+
+    assert simulate_change("scheduler.py") == current
+    assert simulate_change("session_calendar.py") != current
+    assert simulate_change("shadow_publication_evidence.py") != current
+
+
+def test_new_review_keeps_original_proposal_producer(tmp_path, monkeypatch):
+    s, incident = fixture(tmp_path, monkeypatch)
+    with monkeypatch.context() as producer_patch:
+        producer_patch.setattr(shadow_qualification, "_producer", lambda: ORIGINAL_PRODUCER)
+        p = propose(s, incident, pin(incident))
+    a = review(s, p, pin(p), {"decisions": [decision(p)]})
+    assert read(a / "proposal.json")["implementation_hash"] == ORIGINAL_PRODUCER
+    key = read(a / "manifest.json")["logical_identity"]
+    assert key["implementation_hash"] == shadow_qualification._producer() != ORIGINAL_PRODUCER
+    assert validate_qualification(s, a)["proposal_hash"] == decision(p)["proposal_hash"]
+
+
+def test_c4_review_of_original_proposal_is_valid(tmp_path, monkeypatch):
+    s, incident = fixture(tmp_path, monkeypatch)
+    with monkeypatch.context() as producer_patch:
+        producer_patch.setattr(shadow_qualification, "_producer", lambda: ORIGINAL_PRODUCER)
+        p = propose(s, incident, pin(incident))
+        producer_patch.setattr(shadow_qualification, "_producer", lambda: C4_PRODUCER)
+        a = review(s, p, pin(p), {"decisions": [decision(p)]})
+    assert validate_qualification(s, a)["qualified_for_observation"]
+
+
+@pytest.mark.parametrize(
+    ("parent_producer", "claimed_reviewer"),
+    [
+        (None, ORIGINAL_PRODUCER),
+        (C4_PRODUCER, ORIGINAL_PRODUCER),
+        (ORIGINAL_PRODUCER, FULL_UPDATE_PRODUCER),
+    ],
+)
+def test_review_must_have_been_able_to_read_its_parent(
+    tmp_path, monkeypatch, parent_producer, claimed_reviewer
+):
+    s, incident = fixture(tmp_path, monkeypatch)
+    with monkeypatch.context() as producer_patch:
+        if parent_producer:
+            producer_patch.setattr(shadow_qualification, "_producer", lambda: parent_producer)
+        p = propose(s, incident, pin(incident))
+    a = review(s, p, pin(p), {"decisions": [decision(p)]})
+    m = read(a / "manifest.json")
+    m["logical_identity"]["implementation_hash"] = claimed_reviewer
+    m["artifact_id"] = m["artifact_type"] + "_" + payload_hash(m["logical_identity"])[:24]
+    other = a.rename(a.with_name(m["artifact_id"]))
+    atomic_write_json(other / "manifest.json", m)
+    with pytest.raises(DataValidationError, match="incompatible proposal producer"):
+        validate_qualification(s, other)
+
+
+@pytest.mark.parametrize("change", ["calendar", "reader", "rehash"])
+def test_legacy_review_still_checks_reader_and_business_evidence(tmp_path, monkeypatch, change):
+    s, incident = fixture(tmp_path, monkeypatch)
+    with monkeypatch.context() as producer_patch:
+        producer_patch.setattr(shadow_qualification, "_producer", lambda: ORIGINAL_PRODUCER)
+        p = propose(s, incident, pin(incident))
+        a = review(s, p, pin(p), {"decisions": [decision(p)]})
+    assert validate_qualification(s, a)["qualified_for_observation"]
+    if change == "calendar":
+        calendar(s, sunday=1)
+    elif change == "reader":
+        actual = shadow_qualification.file_hash
+        monkeypatch.setattr(
+            shadow_qualification,
+            "file_hash",
+            lambda p: "a" * 64 if p.name == "session_calendar.py" else actual(p),
+        )
+    else:
+        child = a / "summary.json"
+        atomic_write_json(child, dict(read(child), promotion_authorized=True))
+        m = read(a / "manifest.json")
+        m["artifact_hashes"][child.name] = file_sha256(child)
+        atomic_write_json(a / "manifest.json", m)
+    with pytest.raises(DataValidationError, match="RECONSTRUCTION_MISMATCH"):
+        validate_qualification(s, a)
 
 
 def test_artifact_cannot_carry_contradictory_authority(tmp_path, monkeypatch):

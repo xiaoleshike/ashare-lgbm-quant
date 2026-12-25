@@ -96,11 +96,39 @@ Outputs are immutable under `paths.reports/shadow_publication_qualifications/`.
 The content ID binds the contract, implementation, parent kind/ID/manifest
 SHA256, proposal hash, and optional decision hash. The proposal hash covers the
 reconstructed evidence and incident pin. A changed reason or reviewer creates
-a new decision identity. New records use the current producer. The locked
-consumer also reconstructs the original producer from commit `cf501b1`:
-two source digests are pinned, the other 19 must still match, and the full
-digest must equal `65def8c041b0beea48059fd4fda8964b86c0716c5abbe78c98a5958ca12707c7`.
-Neither path skips business reconstruction. Further changes need compatibility review.
+a new decision identity. New records always use the current producer. A review
+of a historical proposal binds the new review producer but preserves the
+proposal's original producer and signed hash.
+
+### Producer compatibility
+
+The qualification reader and writer share the same implementation fingerprint.
+It covers the complete source files in `shadow_qualification._producer()`,
+including the shared `session_calendar.py` implementation of `calendar_flags`.
+The scheduler uses that same function. Changes to unrelated full-update
+scheduling no longer invalidate evidence; changes to calendar interpretation
+still change the fingerprint.
+
+For each review and proposal separately, require either the current digest or
+an exact **reader digest + historical producer digest** pair in
+[`shadow_qualification_compatibility.py`](../src/ashare_quant/orchestration/shadow_qualification_compatibility.py).
+The table is data outside the fingerprint to avoid a self-reference. The
+check itself and the reconstruction code are fingerprinted. The historical
+entries cover `cf501b1` (original), `a75f905` (locked observation admission)
+and `7cd2b2b` (full-update change only). All three used the same calendar
+function. The recorded review producer must also have been able to read
+its own proposal. Of the three historical producers, only `a75f905` could
+review another version (`cf501b1`). Compatibility is directional and never
+transitive. No Git checkout or source substitution is required at runtime.
+
+An unreviewed pair fails with `SHADOW_QUALIFICATION_RECONSTRUCTION_MISMATCH`.
+Before adding a pair, recompute the producer digest from that revision's
+exact source bytes and file inventory, review the semantic diff, and verify
+the original proposal and review through scheduled admission and monitoring.
+Never rewrite a manifest or pin to clear the error. A compatible reader
+still rebuilds the incident, original bundle, calendar, timing, model lineage
+and decision. Restoring readability does not rerun a published day or append
+observations.
 
 Staging writes `proposal.json`, `decisions.json`, `review_template.json` and
 `summary.json`, then `manifest.json`. Validate before atomic publication and

@@ -18,6 +18,7 @@ from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.orchestration import publication_incidents
 from ashare_quant.orchestration.lock import production_snapshot
 from ashare_quant.orchestration.shadow_publication_evidence import reconstruct
+from ashare_quant.orchestration.shadow_qualification_compatibility import V1_READ_COMPATIBILITY
 
 type Record = dict[str, Any]
 KIND = "shadow_publication_qualification"
@@ -54,7 +55,7 @@ def read_qualification_object(path: Path) -> Record:
     return value
 
 
-def _producer(*, original: bool = False) -> str:
+def _producer() -> str:
     base = Path(__file__).parents[1]
     files = (
         "orchestration/shadow_qualification.py",
@@ -63,7 +64,7 @@ def _producer(*, original: bool = False) -> str:
         "orchestration/publication.py",
         "orchestration/publication_seal.py",
         "orchestration/lock.py",
-        "orchestration/scheduler.py",
+        "orchestration/session_calendar.py",
         "data/economic_event_sources.py",
         "backtest/continuous_source.py",
         "models/inference.py",
@@ -79,15 +80,11 @@ def _producer(*, original: bool = False) -> str:
         "monitoring/performance_observation/historical_source.py",
         "monitoring/performance_observation/timing.py",
     )
-    digests = {name: file_hash(base / name) for name in files}
-    if original:
-        # cf501b1: C4 adds a locked reader and an observation-only admission path.
-        # The other 19 dependencies must still match the original producer exactly.
-        digests[files[0]] = "07f3c961b95ca13cf71f0dba4177a23d08b3614d677ac01682081ee8216e9a34"
-        digests["monitoring/performance_observation/validation.py"] = (
-            "0a10a06fb597375d3e7ad3c1d458e678359427bc41bf51d07c5a05098ebbb509"
-        )
-    return payload_hash(digests)
+    return payload_hash({name: file_hash(base / name) for name in files})
+
+
+def _can_read(reader: str, producer: str) -> bool:
+    return reader == producer or producer in V1_READ_COMPATIBILITY.get(reader, ())
 
 
 @contextmanager
@@ -123,19 +120,11 @@ def _derive(
     pin: str,
     body: Record,
     *,
-    producer: str | None = None,
+    producer: str,
 ) -> tuple[Record, Record]:
     _check_path(settings, parent, kind)
     _require(file_hash(parent / "manifest.json") == pin, "PARENT_HASH")
     _require(set(body) == {"decisions"} and isinstance(body["decisions"], list), "DECISIONS")
-    implementation = _producer()
-    if producer is not None and producer != implementation:
-        _require(
-            producer == "65def8c041b0beea48059fd4fda8964b86c0716c5abbe78c98a5958ca12707c7"
-            and producer == _producer(original=True),
-            "RECONSTRUCTION_MISMATCH: unsupported qualification producer",
-        )
-        implementation = producer
     decision = None
     if kind == publication_incidents.KIND:
         _require(not body["decisions"], "PROPOSAL_ONLY")
@@ -145,7 +134,7 @@ def _derive(
         facts = reconstruct(settings, incident)
         facts.update(
             contract=CONTRACT,
-            implementation_hash=implementation,
+            implementation_hash=producer,
             incident_id=parent.name,
             incident_manifest_sha256=pin,
             incident_hash=incident["incident_hash"],
@@ -155,6 +144,12 @@ def _derive(
     else:
         # Only one review layer. Never recurse through a chain of decisions.
         facts = _verify(settings, parent, proposal_only=True)["proposal.json"]
+        # A newer reader cannot retroactively grant an old review producer
+        # the ability to read a proposal it could never have accepted.
+        _require(
+            _can_read(producer, facts["implementation_hash"]),
+            "RECONSTRUCTION_MISMATCH: incompatible proposal producer",
+        )
         _require(len(body["decisions"]) == 1, "ONE_DECISION_REQUIRED")
         signed = _Decision.model_validate(body["decisions"][0])
         _require(signed.proposal_hash == facts["proposal_hash"], "WRONG_PROPOSAL")
@@ -171,7 +166,7 @@ def _derive(
         parent_kind=kind,
         parent_id=parent.name,
         parent_manifest_sha256=pin,
-        implementation_hash=implementation,
+        implementation_hash=producer,
         proposal_hash=facts["proposal_hash"],
         decision_hash=decision_hash,
     )
@@ -225,6 +220,13 @@ def _verify(settings: AppSettings, path: Path, *, proposal_only: bool = False) -
         "MANIFEST",
     )
     key = manifest["logical_identity"]
+    reader = _producer()
+    producer = key["implementation_hash"]
+    # Check each layer independently, then reconstruct with its recorded identity.
+    _require(
+        _can_read(reader, producer),
+        "RECONSTRUCTION_MISMATCH: unsupported qualification producer",
+    )
     kind = key["parent_kind"]
     if proposal_only:
         _require(kind == publication_incidents.KIND, "REVIEW_IS_NOT_A_PROPOSAL")
@@ -236,7 +238,7 @@ def _verify(settings: AppSettings, path: Path, *, proposal_only: bool = False) -
         kind,
         key["parent_manifest_sha256"],
         read_qualification_object(path / "decisions.json"),
-        producer=key["implementation_hash"],
+        producer=producer,
     )
     _require(
         key == logical
@@ -287,7 +289,7 @@ def approved_shadows_under_lock(settings: AppSettings, pins: tuple[str, ...]) ->
 
 def _publish(settings: AppSettings, parent: Path, kind: str, pin: str, body: Record) -> Path:
     with _snapshot(settings):
-        logical, objects = _derive(settings, parent, kind, pin, body)
+        logical, objects = _derive(settings, parent, kind, pin, body, producer=_producer())
         return publish(
             _registry(settings, KIND),
             KIND,

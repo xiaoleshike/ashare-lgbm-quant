@@ -34,7 +34,7 @@ from ashare_quant.monitoring.performance_observation.validation import (
 )
 from ashare_quant.orchestration.lock import production_runs_root
 from ashare_quant.orchestration.publication import _find_run_manifest
-from ashare_quant.orchestration.scheduler import calendar_flags
+from ashare_quant.orchestration.session_calendar import calendar_flags
 
 type Record = dict[str, Any]
 _HORIZONS = (5, 10, 20, 60)

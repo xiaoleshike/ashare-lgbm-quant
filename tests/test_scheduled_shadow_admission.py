@@ -12,12 +12,14 @@ from tests.test_production_pipeline import (
 )
 from tests.test_retraining_trigger import AS_OF, H10, retraining_fixture
 from tests.test_shadow_observation_recovery import DAY, pin, read, scheduled_invocation, setup
+from tests.test_shadow_publication_qualification import ORIGINAL_PRODUCER
 
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.models.shadow.storage import canonical_payload_hash, file_sha256
 from ashare_quant.monitoring.performance.service import PerformanceMonitoringService
 from ashare_quant.monitoring.performance_observation import service
 from ashare_quant.monitoring.performance_observation.storage import observation_source_identity
+from ashare_quant.orchestration import shadow_qualification
 from ashare_quant.orchestration.lock import production_lock
 from ashare_quant.orchestration.publication_access import report_owner
 from ashare_quant.orchestration.scheduler import ProductionScheduler
@@ -77,9 +79,13 @@ def monitor(obs, day):
     ).build(day)
 
 
-def test_timer_to_closed_loop_and_monitor_reader(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "cf501b1"])
+def test_timer_to_closed_loop_and_monitor_reader(tmp_path, monkeypatch, legacy):
     pipeline, _ = make_pipeline(tmp_path)
-    obs = scheduled(tmp_path, monkeypatch)
+    with monkeypatch.context() as producer_patch:
+        if legacy:
+            producer_patch.setattr(shadow_qualification, "_producer", lambda: ORIGINAL_PRODUCER)
+        obs = scheduled(tmp_path, monkeypatch)
 
     class Monitor(FakeMonitoringService):
         def run(self, as_of):
@@ -102,7 +108,9 @@ def test_timer_to_closed_loop_and_monitor_reader(tmp_path, monkeypatch):
     assert result.status == "success", result
     receipt = read(obs.reports_root / "20240115" / "closed_loop_manifest.json")
     stages = {stage["name"]: stage for stage in receipt["stages"]}
-    assert stages["performance_observation"]["metrics"]["screened"][DAY]["selected"] == 6
+    observation = stages["performance_observation"]
+    assert observation["status"] == "success", observation
+    assert observation["metrics"]["screened"][DAY]["selected"] == 6
     assert stages["monitoring"]["status"] == "success"
     blocked = stages["retraining_evaluation"]["metrics"]
     assert blocked["component_status"] == "failed"
