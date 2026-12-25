@@ -370,3 +370,59 @@ The staged manifest binds these tables, `summary.json`, original source pins and
 implementation. Never append candidate rows to the original observations or
 substitute these labels in monitoring, training, trading or promotion. Later
 knowledge of a revision does not establish it was available on the signal date.
+
+### Independent observation label revision permission
+
+`observation_label_revision_authorization_v1` grants **only** permission for
+an isolated comparison of one **newly mature** cohort. It is not a live label
+source. The scheduler, historical H60 comparison, production observation,
+monitoring, screening, retraining, qualification and trading readers do not
+consume these grants. No approval is inferred from a feature release, a
+same-close emergency permit, a change in label coverage or a past comparison.
+
+The issue window is after successful daily publication and closed-loop sealing
+on the Shanghai maturity date, before local midnight. The observer runs before
+the seal exists; never invoke this check from that stage. No date override.
+
+1. With separate operator permission, inspect
+   `monitor label-revision-authorization --help`. Provide `--as-of`,
+   `--horizon` (one of 5, 10, 20, 60), `--run-id`, `--receipt-sha256`,
+   `--observation-manifest-sha256` and `--release-version` from the same
+   sealed publication and its primary observation. Without `--decision`
+   this is read-only: review the scope, preview SHA256 and blank template.
+   A preview is not a grant.
+2. Require a successful feature build and observation, not merely exit 0.
+   Replay the frozen batch and timing. Reject backlog, absent or mixed target
+   cohorts, non-current exits, late, unverified or restricted Shadow signals
+   in the selected cohort. Bind the whole cohort across models; never cherry-pick
+   securities with missing outcomes. Preserve the original raw factors.
+3. Require a regular release effective by maturity. The frozen observation
+   calendar must overlap its last covered session. Reconstruct the original
+   full-market chain, patch coverage and all subsequent open sessions including
+   the cutoff. Check original security codes, mapping, reference prices, factor
+   keys and values, probe anchors and the feature history digest. A missing tail
+   day, incompatible configuration, expired window, emergency use or run conflict
+   blocks issuance. No automatic fallback or re-query.
+4. Only a separate human decision may populate the exact template fields
+   `preview_sha256`, `decision` (`AUTHORIZE_ISOLATED_LABEL_COMPARISON`),
+   `reviewed_by` and `review_reason`. After approval repeat the same command
+   with `--decision` pointing to that JSON. The writer rechecks the inputs
+   under the configured production lock. Exactly one immutable grant is allowed
+   per maturity date and horizon; identical retries reuse it. An operator record
+   is an attestation, not a cryptographic signature. Retain the returned path
+   and manifest hash independently.
+5. Run `monitor label-revision-authorization-validate` with that exact
+   `--artifact` and `--manifest-sha256`. The isolated subtree under
+   `reports/research_observation_label_authorizations` contains only the
+   scope, decision, frozen tail quotes and manifest. Verification requires the
+   pinned producer, original publication, observation, release, mapping and
+   config. It uses neither live raw partitions nor the active release pointer.
+   A producer change requires explicit compatibility review.
+
+Archive validation can pass after expiry. A comparison reader must additionally
+call `require_authorization` with independent pins and horizon **on that same
+day**. The function checks scope and time; it does not generate labels. A future
+comparison consumer must verify the pinned inputs under lock, rebuild and rank
+the entire signal population before projection, and keep both versions separate.
+Publication of such comparisons or any change to live consumers requires a
+separate review and authorization.

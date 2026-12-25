@@ -1126,6 +1126,12 @@ def add_monitor_parser(
     compare = commands.add_parser(
         "historical-label-compare", help="Compare one sealed H60 batch in research isolation."
     )
+    authorization = commands.add_parser(
+        "label-revision-authorization",
+        help="Preview a same-close isolated comparison permit; --decision seals it.",
+    )
+    authorization.add_argument("--horizon", required=True, type=int, choices=(5, 10, 20, 60))
+    authorization.add_argument("--decision", type=Path, help="Explicit operator review JSON.")
     for name in (
         "as-of",
         "run-id",
@@ -1134,6 +1140,12 @@ def add_monitor_parser(
         "release-version",
     ):
         compare.add_argument(f"--{name}", required=True)
+        authorization.add_argument(f"--{name}", required=True)
+    permit_check = commands.add_parser(
+        "label-revision-authorization-validate", help="Rebuild one archived comparison permit."
+    )
+    permit_check.add_argument("--artifact", required=True, type=Path)
+    permit_check.add_argument("--manifest-sha256", required=True)
     check = commands.add_parser(
         "historical-label-validate", help="Reconstruct a pinned retrospective H60 comparison."
     )
@@ -3800,6 +3812,47 @@ def run_monitor_command(args: argparse.Namespace) -> int:
 
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
+    if args.monitor_command in {
+        "label-revision-authorization",
+        "label-revision-authorization-validate",
+    }:
+        from ashare_quant.monitoring import observation_label_authorization as authorization
+        from ashare_quant.monitoring.historical_label_sources import LabelPins
+
+        config = Path(effective_config_path(args.config))
+        try:
+            if args.monitor_command == "label-revision-authorization-validate":
+                authorization.validate_authorization(
+                    settings, config, args.artifact, args.manifest_sha256
+                )
+                print(json.dumps({"artifact": str(args.artifact), "validation": "PASS"}))
+            else:
+                revision_pins = LabelPins(
+                    args.as_of,
+                    args.run_id,
+                    args.receipt_sha256,
+                    args.observation_manifest_sha256,
+                    args.release_version,
+                )
+                decision = (
+                    authorization.read_decision(args.decision)
+                    if args.decision is not None
+                    else None
+                )
+                print(
+                    json.dumps(
+                        authorization.authorize(
+                            settings, config, revision_pins, args.horizon, decision=decision
+                        )
+                    )
+                )
+        except ProductionLockError as error:
+            print(str(error), file=sys.stderr)
+            return 3
+        except (DataValidationError, OSError, ValueError, KeyError, TypeError) as error:
+            print(f"label revision authorization failed: {error}", file=sys.stderr)
+            return 2
+        return 0
     if args.monitor_command in {"historical-label-compare", "historical-label-validate"}:
         from ashare_quant.models.shadow.storage import file_sha256
         from ashare_quant.monitoring.historical_label_sources import LabelPins
