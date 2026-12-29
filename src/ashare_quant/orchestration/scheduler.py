@@ -416,9 +416,9 @@ class FullDataUpdateScheduler:
                     },
                 )
                 record_stage_start(run, "data_validate")
-                validation = DataValidator(self.raw_store).validate_all(
-                    ALL_DATASETS, downloads=downloads
-                )
+                validation = DataValidator(
+                    self.raw_store, mapping_path=self.settings.security_identity.mapping_path
+                ).validate_all(ALL_DATASETS, downloads=downloads)
                 append_validation_results(self.settings.paths.data_quality_logs, validation)
                 errors = [
                     error for result in validation if not result.ok for error in result.errors

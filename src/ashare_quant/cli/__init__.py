@@ -1958,8 +1958,9 @@ def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
         print_gap_reports(reports)
         return 1 if any(report.has_gaps for report in reports) else 0
 
+    validator = DataValidator(store, mapping_path=settings.security_identity.mapping_path)
     if args.data_command == "validate":
-        results = DataValidator(store).validate_all(dataset_names)
+        results = validator.validate_all(dataset_names)
         print_validation_results(results)
         return 0 if all(result.ok for result in results) else 1
 
@@ -1992,13 +1993,12 @@ def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
         print(f"data ingestion failed: {error}", file=sys.stderr)
         return 2
 
-    validation_results = DataValidator(store).validate_all(
-        dataset_names, downloads=download_results
-    )
+    validation_results = validator.validate_all(dataset_names, downloads=download_results)
     append_validation_results(settings.paths.data_quality_logs, validation_results)
     for validation in validation_results:
-        if validation.status == "refresh_failed":
-            print(validation.errors[0], file=sys.stderr)
+        if not validation.ok:
+            for message in validation.errors:
+                print(message, file=sys.stderr)
     maybe_launch_baostock_previous_day_check(
         settings.data.run_baostock_post_ingestion_check,
         args.config,

@@ -225,7 +225,7 @@ Do not place real tokens in YAML, `.env.example`, tests, or committed files.
 
 | Entry point | Selection and end date | Repair, refresh and locking |
 | --- | --- | --- |
-| Standalone `data update` | Eight defaults: `stock_basic`, `trade_cal`, `daily`, `adj_factor`, `daily_basic`, `suspend_d`, `stk_limit`, `index_daily`. Without `--end-date`, uses the host's current date. | No gap repair unless requested. Existing snapshots follow the configured refresh policy. Neither standalone `data init` nor `data update` takes the production lock. |
+| Standalone `data update` | Eight defaults: `stock_basic`, `trade_cal`, `daily`, `adj_factor`, `daily_basic`, `suspend_d`, `stk_limit`, `index_daily`. Without `--end-date`, uses the host's current date. | No gap repair unless requested. Existing snapshots follow the configured refresh policy. Both CLI writers (`data init`, `data update`) take the configured production lock. |
 | Scheduled `pipeline production` | Same eight. Automatic invocation checks **today** against local `trade_cal` and the configured ready time; it can skip without updating. | Under the shared lock: update with gap repair, no forced snapshot refresh, validation and session-specific readiness gates. Continues into production workflows; not a maintenance shortcut. |
 | Scheduled `pipeline full-update` | **All registered datasets**, even absent optional ones. Ends at the last locally known completed open session (15:00 cutoff in production timezone). | Under the shared lock: repair supported gaps, force snapshot refresh, then validate all. No dataset allowlist on this command. |
 
@@ -244,12 +244,22 @@ Interpret [configured raw readiness](../config/default.yaml) as follows:
 | Dataset | Check and interpretation |
 | --- | --- |
 | `trade_cal` | Verify the intended date and its open/closed flag locally first. A maximum date beyond the target does not prove the target row exists. |
-| `daily`, `adj_factor`, `daily_basic`, `stk_limit`, `index_daily` | Hard gate: partitions, rows and gap check **on the target session**. Daily row counts have floor/drift checks; indices also check required benchmark codes. Date presence alone cannot detect a partial stock cross-section. |
+| `daily`, `adj_factor`, `daily_basic`, `stk_limit`, `index_daily` | Hard gate: partitions, rows and gap check **on the target session**. Daily row counts have floor/drift checks; indices also check required benchmark codes. Every daily quote must match one finite positive adjustment factor by canonical security and trade date. |
 | `suspend_d` | Rows **or** explicit empty-result marker on the target session; an unmarked empty is a readiness failure. An empty result is not evidence about a particular missing quote. |
 | `stock_basic` | Snapshot age is file mtime, not provider vintage. Raw freshness warns if missing or older than 14 days with the checked-in policy; default-dataset validation is a separate gate. |
 | `income`, `balancesheet`, `cashflow`, `fina_indicator` | Soft warning for missing data or maximum announcement date lagging by more than 550 calendar days. One recent filing says nothing about missing issuers or revisions. These are **not** in the daily update set. |
 | `namechange` | Event gate checks file existence only, not last announcement, completeness or current ST state. |
 | Other optional series | No implicit raw readiness gate. Compare against the endpoint's publication cadence, exchange scope, inception and revision policy; monthly releases and sparse events need not have daily rows. Missing/empty optional datasets can validate as `skipped_optional`. |
+
+Joint validation (`data validate --dataset daily --dataset adj_factor` and
+post-ingestion validation when both datasets are selected) also checks stored
+trade months, stopping at the first failing partition. Use the configured,
+effective-dated security aliases; conflicts remain errors. A factor without
+a quote is allowed and does not establish tradability. A quote without a
+usable factor blocks the batch, even if totals and maximum dates look normal.
+Single-dataset checks do not certify pairing. Gap repair by date may skip an
+incomplete cross-section: compare a fresh provider response against the exact
+missing keys before any authorized repair. Never assume a first-day factor is 1.
 
 ### Operator workflow
 

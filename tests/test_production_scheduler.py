@@ -319,7 +319,7 @@ def test_weekly_full_update_resolves_trade_cal_and_uses_all_update_controls(
             return []
 
     class FakeValidator:
-        def __init__(self, raw_store) -> None:
+        def __init__(self, raw_store, *, mapping_path: Path) -> None:
             pass
 
         def validate_all(self, datasets: tuple[str, ...], *, downloads) -> list[object]:

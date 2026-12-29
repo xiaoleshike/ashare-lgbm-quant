@@ -23,6 +23,7 @@ from ashare_quant.data.bounded_scan import (
 )
 from ashare_quant.data.datasets import DATASET_SPECS, DatasetSpec, get_dataset_spec
 from ashare_quant.data.exceptions import DataValidationError
+from ashare_quant.data.quote_coverage import validate_quote_history
 from ashare_quant.data.research_feeds import verify_observations
 from ashare_quant.data.storage import ParquetDataStore
 
@@ -73,8 +74,9 @@ class _Quality:
 class DataValidator:
     """Run exact global checks with projected batches and private disk-backed SQL."""
 
-    def __init__(self, store: ParquetDataStore) -> None:
+    def __init__(self, store: ParquetDataStore, *, mapping_path: Path | None = None) -> None:
         self._store = store
+        self._mapping_path = mapping_path
 
     def _scan(self, spec: DatasetSpec) -> ParquetScan:
         quality_columns = {
@@ -523,6 +525,21 @@ class DataValidator:
                     result.warnings,
                 )
             results.append(result)
+        valid = {r.dataset for r in results if r.ok}
+        if {"daily", "adj_factor"} <= valid:
+            from ashare_quant.config.settings import SecurityIdentitySettings
+
+            try:
+                validate_quote_history(
+                    self._store, self._mapping_path or SecurityIdentitySettings().mapping_path
+                )
+            except (DataValidationError, duckdb.Error, OSError, ValueError) as error:
+                results = [
+                    ValidationResult(r.dataset, False, "invalid", (str(error),), r.warnings)
+                    if r.dataset == "adj_factor"
+                    else r
+                    for r in results
+                ]
         return results
 
 

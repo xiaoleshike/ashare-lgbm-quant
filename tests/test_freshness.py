@@ -5,6 +5,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import pytest
 
 from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.datasets import get_dataset_spec
@@ -47,6 +48,38 @@ def test_missing_benchmark_entity_fails(tmp_path: Path) -> None:
 
     assert not result.ready
     assert any("benchmark index entities missing" in failure for failure in result.hard_failures)
+
+
+def test_raw_gate_rejects_missing_factor_even_with_surplus_rows(tmp_path: Path) -> None:
+    service = freshness_fixture(tmp_path)
+    raw = service.raw_store
+    spec = get_dataset_spec("adj_factor")
+    path = next(raw.dataset_dir(spec).rglob("*.parquet"))
+    factors = pd.read_parquet(path)
+    row = factors.trade_date.eq(AS_OF) & factors.ts_code.eq("000001.SZ")
+    factors.loc[row, "ts_code"] = "000006.SZ"
+    pd.concat([factors, factors.loc[row].assign(ts_code="000007.SZ")]).to_parquet(path, index=False)
+    result = service.check_raw(AS_OF)
+    assert result.details["row_counts"]["adj_factor"] == 6
+    assert result.details["gap_details"]["adj_factor"]["missing_dates"] == []
+    assert not result.ready
+    assert any("000001.SZ" in msg and AS_OF in msg for msg in result.hard_failures)
+    raw.write(spec, pd.DataFrame([dict(ts_code="000001.SZ", trade_date=AS_OF, adj_factor=1.0)]))
+    repaired = service.check_raw(AS_OF)
+    assert repaired.ready
+    assert repaired.details["quote_factor_coverage"]["matched"] == 5
+
+
+@pytest.mark.parametrize("bad", [None, float("inf"), -1.0, 0.0])
+def test_raw_gate_rejects_unusable_factor(tmp_path: Path, bad: float | None) -> None:
+    service = freshness_fixture(tmp_path)
+    service.raw_store.write(
+        get_dataset_spec("adj_factor"),
+        pd.DataFrame([dict(ts_code="000001.SZ", trade_date=AS_OF, adj_factor=bad)]),
+    )
+    result = service.check_raw(AS_OF)
+    assert not result.ready
+    assert any("adj_factor" in msg and "000001.SZ" in msg for msg in result.hard_failures)
 
 
 def test_legitimate_empty_suspend_is_explicit_and_optional_financial_data_warns(

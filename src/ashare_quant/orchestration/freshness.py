@@ -16,6 +16,8 @@ from ashare_quant.config.settings import AppSettings, ProductionFreshnessSetting
 from ashare_quant.data.datasets import get_dataset_spec
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.ingestion import DataIngestionService
+from ashare_quant.data.quote_coverage import quote_factor_coverage
+from ashare_quant.data.security_identity import SecurityIdentityResolver
 from ashare_quant.data.storage import ParquetDataStore
 from ashare_quant.features.storage import FeatureStore
 from ashare_quant.universe.storage import UniverseStore
@@ -134,6 +136,7 @@ class FreshnessService:
         warnings.extend(session.warnings)
         actual_max_dates: dict[str, str | None] = {}
         row_counts: dict[str, int] = {}
+        paired_inputs: dict[str, DataFrame] = {}
         gap_details: dict[str, Any] = {}
         ingestion = DataIngestionService(self.settings, store=self.raw_store)
 
@@ -145,6 +148,8 @@ class FreshnessService:
             actual_max_dates[name] = statistics.max_date
             frame = self.raw_store.read_dataset(spec, as_of, as_of)
             row_counts[name] = len(frame)
+            if name in {"daily", "adj_factor"}:
+                paired_inputs[name] = frame
             if statistics.partition_count == 0:
                 failures.append(f"required raw dataset is missing: {name}")
             if frame.empty:
@@ -159,6 +164,18 @@ class FreshnessService:
             if report.has_gaps:
                 failures.append(f"required raw dataset has unresolved as-of gap: {name} {as_of}")
 
+        coverage = {}
+        if len(paired_inputs) == 2:
+            try:
+                coverage = quote_factor_coverage(
+                    paired_inputs["daily"],
+                    paired_inputs["adj_factor"],
+                    SecurityIdentityResolver.from_path(
+                        self.settings.security_identity.mapping_path
+                    ),
+                )
+            except DataValidationError as error:
+                failures.append(str(error))
         required_indices = self._required_index_codes(policy)
         index_frame = self.raw_store.read_dataset(get_dataset_spec("index_daily"), as_of, as_of)
         available_indices = set(index_frame.get("ts_code", pd.Series(dtype=str)).astype(str))
@@ -229,6 +246,7 @@ class FreshnessService:
                 "actual_max_dates": actual_max_dates,
                 "required_entities": {"index_daily": list(required_indices)},
                 "row_counts": row_counts,
+                "quote_factor_coverage": coverage,
                 "gap_details": gap_details,
                 "legitimate_empty_sessions": legitimate_empty,
                 "soft_dataset_lags": soft_lags,

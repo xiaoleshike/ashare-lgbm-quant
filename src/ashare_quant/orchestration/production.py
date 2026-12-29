@@ -204,7 +204,9 @@ class ProductionDailyStageExecutor:
             refresh_snapshots=False,
             repair_gaps="--repair-gaps" in arguments,
         )
-        validation = DataValidator(self.raw_store).validate_all(DEFAULT_DATASETS)
+        validation = DataValidator(
+            self.raw_store, mapping_path=self.settings.security_identity.mapping_path
+        ).validate_all(DEFAULT_DATASETS)
         append_validation_results(self.settings.paths.data_quality_logs, validation)
         errors = [error for result in validation if not result.ok for error in result.errors]
         warnings = tuple(warning for result in validation for warning in result.warnings)
@@ -227,7 +229,9 @@ class ProductionDailyStageExecutor:
         )
 
     def _data_validate(self) -> StageResult:
-        validation = DataValidator(self.raw_store).validate_all(DEFAULT_DATASETS)
+        validation = DataValidator(
+            self.raw_store, mapping_path=self.settings.security_identity.mapping_path
+        ).validate_all(DEFAULT_DATASETS)
         errors = [error for result in validation if not result.ok for error in result.errors]
         return StageResult(
             status="failed" if errors else "success",

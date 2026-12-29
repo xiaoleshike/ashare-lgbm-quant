@@ -15,6 +15,33 @@ def _forbid_history(*args, **kwargs):
     raise AssertionError("whole-history pandas read is forbidden")
 
 
+def test_cli_joint_validation_checks_older_days_and_verified_aliases(tmp_path, monkeypatch, capsys):
+    from ashare_quant import cli
+
+    store = ParquetDataStore(tmp_path)
+    quote = dict(ts_code="430017.BJ", open=10, high=10, low=10, close=10, vol=100)
+    days = ["20240131", "20240201"]
+    store.write(get_dataset_spec("daily"), pd.DataFrame([{**quote, "trade_date": d} for d in days]))
+    spec = get_dataset_spec("adj_factor")
+    store.write(
+        spec,
+        pd.DataFrame(
+            {"ts_code": ["000001.SZ", "920017.BJ"], "trade_date": days, "adj_factor": [1.0, 1.0]}
+        ),
+    )
+    monkeypatch.setattr(ParquetDataStore, "read_dataset", _forbid_history)
+    cmd = ["data", "--storage-root", str(tmp_path), "validate", "--dataset", "daily"]
+    assert cli.main(cmd) == 0
+    cmd += ["--dataset", "adj_factor"]
+    assert cli.main(cmd) == 1
+    text = capsys.readouterr().out
+    assert "20240131" in text and "920017.BJ" in text
+    store.write(spec, pd.DataFrame([dict(ts_code="920017.BJ", trade_date=days[0], adj_factor=1.0)]))
+    assert cli.main(cmd) == 0
+    store.write(spec, pd.DataFrame([dict(ts_code="430017.BJ", trade_date=days[0], adj_factor=2.0)]))
+    assert cli.main(cmd) == 1
+
+
 def test_status_and_validator_do_not_read_whole_history(tmp_path, monkeypatch) -> None:
     store = ParquetDataStore(tmp_path)
     spec = get_dataset_spec("cyq_chips")
