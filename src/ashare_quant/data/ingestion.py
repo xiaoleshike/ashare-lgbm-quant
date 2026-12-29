@@ -343,6 +343,11 @@ class DataIngestionService:
             if research_feeds.FEEDS[name].date_arg in {"", "period"}
             else max(first, prior.strftime("%Y%m%d"))
         )
+        if name == "new_share":
+            # The query key is the subscription date. A listing date may arrive
+            # weeks later, even after newer IPOs advanced the watermark.
+            window = datetime.strptime(end, "%Y%m%d") - timedelta(days=research_feeds.MAX_DAYS - 1)
+            start = max(first, min(last, window.strftime("%Y%m%d")))
         return self._download_research(name, start, end, code)
 
     def _download_research(

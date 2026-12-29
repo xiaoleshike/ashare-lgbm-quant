@@ -1,10 +1,104 @@
 # Tushare 增量数据与 MCP 研究路线图
 
-更新：2026-12-22。本仓 A 股日频研究、可执行性诊断和本地人工复核。初次调研仅查代码、目录名和公开文档；后续按操作员授权，对 17 个积分接口各做一次有界只读核验，MCP 仅远程握手与列工具。下文不授予进一步采集、采购、外发、训练或交易权限。
+更新：2026-12-29。本仓 A 股日频研究、可执行性诊断和本地人工复核。初次调研仅查代码、目录名和公开文档；后续按操作员授权，分两轮对 17 + 9 个积分接口做有界只读核验，MCP 仅远程握手与列工具。下文不授予进一步采集、采购、外发、训练或交易权限。
 
-**已接入原始数据，尚未引入模型。** 在板块基线 `7e1fd3f` 上增加 [17 项显式选择的研究源](data_ingestion.md#research-observations)，不改八个默认源、不随周全量自动采集。下一步先做两张差异表：历史 ST 状态、财报预约与实际披露。申万历史行业归属仍不能解禁行业特征。批量采集与本机临时查询走两条独立路径。
+**已接入原始数据，尚未引入模型。** [26 项显式选择的研究源](data_ingestion.md#research-observations)不改八个默认源、不随周全量自动采集。申万行情不能代替历史行业归属。批量采集与本机临时查询走两条独立路径。
 
-## 一、去重范围与实际缺口
+## 2026-12-29 增量验收
+
+### THS 20261225
+
+调查对象是隔离目录的 [ths_daily](https://tushare.pro/document/2?doc_id=260)
+日线，不是同花顺成分股快照。基线 `3868db2` 加本地修改。原始两日
+Parquet SHA256：`4be8a59f6b68ec10122bd7400972c884a7555f18ba4d6a4520ee9a1f5eb81d0d`。
+更新日志 `board_update_20261229_150300.log` SHA256：
+`cbfb35b385381bda9fe4dae3a58c57469f6af677a676a45262ecda11e734e1c1`。
+以下线上抽样为当时的内存只读结果，不是新的冻结源。各请求一次、不重试。
+
+| 交易日 | 按日返回 | 相对上一样本的代码集合变化 | 交集里前收与上次收盘不符 |
+|---|---:|---:|---:|
+| 20261223 | 1872 | 未对照 | 未对照 |
+| 20261224 | 1872 | 0 | 0 |
+| 20261225 | 1581 | -291 | 0 |
+| 20261228 | 1872 | +291 | 249 |
+
+四次按日请求均小于 3000、无重复代码、无下一页。25 日、28 日与本地按
+代码对照，收盘、前收、涨跌幅一致。28 日独有的 291 个代码在 23、24
+日均出现过：875 系列 218 个、871 系列 56 个、700 系列 15 个、873 系列
+2 个。另用 12 月 1 至 28 日单代码窗口核对两例：
+
+- `875001.TI` 返回 19 行，跳过 25 日；28 日前收和 24 日收盘均为
+  2501.827。支持供应商该日返回集合有缺口，不证明 291 个指数停发或新设。
+- `700722.TI` 返回 20 行；25 日收盘 418.2554、28 日前收 416.4164、
+  收盘 420.3228、供应商涨幅 0.9381%。原始值在按日和单代码口径均可复现。
+
+249 个断点均在 700 系列（共有 450 个同系列代码）；227 个差异超过
+0.01 点，13 个超过 10 bp，最大约 44.16 bp（以 28 日前收为分母）。
+当日 close - pre_close 与 change 一致，按当日前收还原 pct_change 的最大误差
+小于 0.00004 个百分点。改用上个切面的收盘，有 3 个涨跌方向改变。
+不是本地丢页或简单四位小数舍入能够解释的；缺报、指数口径重算或供应商
+修订的具体原因仍未知。保留原值；未经进一步核对不得把缺口补成零涨跌、
+跨日拼接成连续价格或将这组差异作为模型收益。按日验收不证明横截面完整。
+
+### 分段回填次序
+
+原两日 4563 次请求约 620 秒；TS/DC 成员占 4452 次。通达信混合响应
+在 offset=99000 分别返回 1345 和 2408 行，后者再增加 592 行就需要
+处理满页边界。[tdx_member](https://tushare.pro/document/2?doc_id=377)
+按日按板块抽查 `880904.TDX`，12 月 28 日 1249 个成员与隔离库集合相同。
+到达上限后的重取路径只用离线测试，未在线触发。两日旧数据作为本地
+输入重建 14 项，共 766747 行逐值相同；复验与再次执行均未请求接口。
+
+1. 在新隔离根按[分段命令](data_ingestion.md#resumable-board-segments)试跑
+   12 月 21 至 25 日，保留日志，回看 25 日同花顺标识集合。此次没有启动试跑。
+2. 先按数据源核对目录、行情和成员，缺失日期、板块、目录数量不符或
+   跨页重复均需定位。目录无独立数量的东财只能核验每个目录键出现，
+   不可宣称成分总量得到外部证明。
+3. 通过后按各源可用起点分周倒排，避免生产时段。先轻量行情及榜单，
+   再通达信、东财、TS 成员，逐月执行 gaps 和 validate。按两日规模外推，
+   每五个交易日约 26 分钟，仅作排程参考。完整切片可复用，但新日期首次
+   采集仍需逐板块请求。分段命令不会推断新交易日或自动安排后续工作。
+
+### 新增九项研究观察
+
+项目 HTTPS 客户端每接口一次，无重试，未写入正式库。样本均非空且
+未提示后续页。限额和真实权限仍可能变化，详见[字段与接口链接](data_ingestion.md#research-observations)。
+
+| 优先级 | 接口 | 本轮样本 | 行数 | 接入限制 |
+|---|---|---|---:|---|
+| P0 | bse_mapping | 当日无日期过滤 | 248 | 旧码和新码各自唯一；非代码生效日证明 |
+| P0 | new_share | 20261201 至 20261228 发行 | 6 | 两个上市日为空；CLI 按发行日分片 |
+| P0 | daily_info | 20261228 | 12 | SH 9、SZ 3，口径交叠 |
+| P0 | index_dailybasic | 20261228 | 38 | SH 14、SZ 12、CSI 12 |
+| P1 | sw_daily | 20261228 | 439 | .SI 指数，不是个股 |
+| P1 | margin_coll | 20261228、000001.SZ | 1 | 按参数表要求单证券；不尝试示例中的其他接口 |
+| P2 | moneyflow_cnt_ths | 20261228 | 386 | 净额以亿元计 |
+| P2 | moneyflow_ind_dc | 20261228 | 1102 | 概念 576、行业 495、地域 31；净额以元计 |
+| P2 | limit_step | 20261228 | 7 | 2 连板 5、3 连板 2，保留原始字段 |
+
+后续操作员可分组试采。先核对返回行数、跳过与空响应，再决定是否扩展。
+下例只用于新的隔离根；当天快照命令不回填历史。后续逐组将 `init`
+换为 `update`，去掉 `--start-date` 并指定新的截止日和同一作用域。
+
+```bash
+cd /home/zhangkangle/workspaces/ashare-lgbm-quant
+q=(.venv/bin/ashare-quant --config config/default.yaml data --storage-root .local/market-observations-v1)
+today=$(TZ=Asia/Shanghai date +%Y%m%d)
+"${q[@]}" init --dataset bse_mapping --start-date "$today" --end-date "$today"
+"${q[@]}" init --dataset new_share --start-date 20261223 --end-date 20261223
+"${q[@]}" init --dataset daily_info --dataset index_dailybasic --start-date 20261228 --end-date 20261228
+"${q[@]}" init --dataset sw_daily --start-date 20261228 --end-date 20261228
+"${q[@]}" init --dataset margin_coll --source-code 000001.SZ --start-date 20261228 --end-date 20261228
+"${q[@]}" init --dataset moneyflow_cnt_ths --dataset moneyflow_ind_dc --dataset limit_step --start-date 20261228 --end-date 20261228
+"${q[@]}" validate --dataset bse_mapping --dataset new_share --dataset daily_info --dataset index_dailybasic \
+  --dataset sw_daily --dataset margin_coll --dataset moneyflow_cnt_ths --dataset moneyflow_ind_dc --dataset limit_step
+```
+
+## 首批 17 项调研记录
+
+以下为 12 月 22 日及以前的基线与核验记录，不含上表的九项新数据。
+
+### 一、去重范围与实际缺口
 
 - 调研基线 `main@5038aae`。按[数据集注册表](../src/ashare_quant/data/datasets.py)的逻辑名、`endpoint`、`vip_endpoint` 对照[默认路径](../config/default.yaml) `data_on_sata/parquet/` 和 `data/parquet/` 的一级目录。核对时两份目录名集合均与该提交的 45 项一致。目录存在不证明是两份独立数据、全量、最新或已进入研究快照。之后板块新增 14 项，本轮再增加 17 项，注册数不是已入库数。
 - 排除全部默认与可选项，包括日周月行情、日历、上市及更名、复权、停复牌、限价、指数日线、基金及期权基础表、六类财务表及 VIP 路径、股通、质押、解禁、回购、股东交易、龙虎榜、两融、资金流、金股、筹码、技术指标和宏观表。另排除已有专项入口的 [dividend](../src/ashare_quant/data/economic_event_sources.py) 和 [anns_d](../src/ashare_quant/data/terminal_announcement_sources.py)；专项探查不等于日常全量库。

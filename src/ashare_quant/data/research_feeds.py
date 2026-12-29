@@ -125,6 +125,76 @@ FEEDS = {
     ),
 }
 
+# These identities are feed-local, not a grant to resolve security aliases.
+MARKET_FEEDS = {
+    "moneyflow_cnt_ths": Feed(
+        "trade_date",
+        ("trade_date", "ts_code", "name", "net_buy_amount", "net_sell_amount", "net_amount"),
+        5000,
+        unique=("ts_code",),
+    ),
+    "moneyflow_ind_dc": Feed(
+        "trade_date",
+        ("trade_date", "ts_code", "name", "content_type", "net_amount", "net_amount_rate", "rank"),
+        5000,
+        unique=("content_type", "ts_code"),
+    ),
+    "limit_step": Feed(
+        "trade_date", ("trade_date", "ts_code", "name", "nums"), 2000, unique=("ts_code",)
+    ),
+    "sw_daily": Feed(
+        "trade_date",
+        ("ts_code", "trade_date", "name", "open", "high", "low", "close", "pct_change"),
+        4000,
+        unique=("ts_code",),
+    ),
+    "margin_coll": Feed(
+        "trade_date",
+        (
+            "ts_code",
+            "trade_date",
+            "seq_no",
+            "pre_qty",
+            "change_qty",
+            "qty",
+            "guar_mcap",
+            "total_mcap",
+            "guar_ratio",
+        ),
+        6000,
+        unique=("ts_code",),
+        code_arg="ts_code",
+    ),
+    "bse_mapping": Feed("", ("name", "o_code", "n_code", "list_date"), 1000, unique=("o_code",)),
+    "new_share": Feed(
+        "range",
+        ("ts_code", "sub_code", "name", "ipo_date", "issue_date"),
+        2000,
+        response_date="ipo_date",
+        unique=("ts_code",),
+    ),
+    "daily_info": Feed(
+        "trade_date",
+        ("trade_date", "ts_code", "ts_name", "exchange", "com_count"),
+        4000,
+        unique=("ts_code",),
+    ),
+    "index_dailybasic": Feed(
+        "trade_date",
+        ("trade_date", "ts_code", "total_mv", "pe", "pe_ttm", "pb"),
+        3000,
+        unique=("ts_code",),
+    ),
+}
+FEEDS.update(MARKET_FEEDS)
+MARKET_CODES = {
+    "moneyflow_cnt_ths": r"[0-9]{6}\.TI",
+    "moneyflow_ind_dc": r"BK[0-9]+\.DC",
+    "sw_daily": r"[0-9]{6}\.SI",
+    "daily_info": r"(SH|SZ)_[A-Za-z0-9_]+",
+    "index_dailybasic": r"[A-Z0-9]{6}\.(SH|SZ|CSI)",
+}
+
 KEY = ("source_date", "source_version", "source_ordinal")
 META = (*KEY, "observed_at_utc", "source_query", "source_rows", "source_scope")
 # Extra native inputs needed when projecting only usable dates.
@@ -151,6 +221,8 @@ def check_scope(names: tuple[str, ...], code: str | None) -> None:
 
 def check_window(name: str, start: str, end: str) -> tuple[str, ...]:
     days = checked_days(start, end)
+    if name == "limit_step" and start < "20231113":
+        raise DataValidationError("limit_step: starts at 20231113")
     if FEEDS[name].date_arg == "period" and (
         start != end or end[4:] not in {"0331", "0630", "0930", "1231"}
     ):
@@ -239,6 +311,58 @@ class ObservationAudit:
         )
 
 
+def _market_dates(values: pd.Series) -> pd.Series:
+    text = values.astype("string")
+    valid = text.str.fullmatch(r"[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2}", na=False)
+    return pd.to_datetime(
+        text.where(valid).str.replace("-", "", regex=False), format="%Y%m%d", errors="coerce"
+    )
+
+
+def _check_mapping_day(day: str, observed: datetime) -> None:
+    if observed.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d") != day:
+        raise DataValidationError("bse_mapping: observation outside snapshot date")
+
+
+def _market_checks(name: str, frame: pd.DataFrame) -> None:
+    if name == "bse_mapping":
+        for column in ("o_code", "n_code"):
+            if not frame[column].astype("string").str.fullmatch(r"[0-9]{6}\.BJ", na=False).all():
+                raise DataValidationError("bse_mapping: invalid Beijing code")
+        dates = _market_dates(frame.list_date)
+        if dates.isna().any() or frame.o_code.eq(frame.n_code).any():
+            raise DataValidationError("bse_mapping: invalid listing date or identical codes")
+    elif name == "new_share":
+        issue = _market_dates(frame.issue_date)
+        ipo = _market_dates(frame.ipo_date)
+        if (frame.issue_date.notna() & (issue.isna() | issue.lt(ipo))).any():
+            raise DataValidationError("new_share: invalid listing date")
+    elif name == "daily_info":
+        if not frame.ts_code.astype("string").str[:2].eq(frame.exchange).fillna(False).all():
+            raise DataValidationError("daily_info: unexpected exchange")
+    elif name == "sw_daily":
+        close = pd.to_numeric(frame.close, errors="coerce")
+        if not close.between(0, float("inf"), inclusive="neither").fillna(False).all():
+            raise DataValidationError("sw_daily: invalid close")
+    elif name == "margin_coll":
+        for field in ("qty", "pre_qty", "guar_mcap", "total_mcap"):
+            values = pd.to_numeric(frame[field], errors="coerce")
+            if not values.between(0, float("inf"), inclusive="left").fillna(False).all():
+                raise DataValidationError(f"margin_coll: invalid {field}")
+    elif name in {"moneyflow_cnt_ths", "moneyflow_ind_dc"}:
+        amounts = pd.to_numeric(frame.net_amount, errors="coerce")
+        if not amounts.abs().lt(float("inf")).fillna(False).all():
+            raise DataValidationError(f"{name}: invalid net amount")
+        if (
+            name == "moneyflow_ind_dc"
+            and not frame.content_type.isin(["行业", "概念", "地域"]).all()
+        ):
+            raise DataValidationError("moneyflow_ind_dc: invalid board type")
+    elif name == "limit_step":
+        if not frame.nums.astype("string").str.fullmatch(r"[1-9][0-9]*", na=False).all():
+            raise DataValidationError("limit_step: invalid streak")
+
+
 def _check(name: str, day: str, frame: pd.DataFrame, params: dict[str, str]) -> None:
     feed = FEEDS[name]
     if not frame.columns.is_unique or set(frame.columns).intersection(META + QUALITY_COLUMNS):
@@ -258,6 +382,8 @@ def _check(name: str, day: str, frame: pd.DataFrame, params: dict[str, str]) -> 
             raise DataValidationError(f"{name}: wrong {key}")
     for code in ("ts_code", "con_code"):
         pattern = FUND if name == "fund_portfolio" else SECURITY
+        if code == "ts_code":
+            pattern = MARKET_CODES.get(name, pattern)
         if name == "report_rc" and code == "ts_code":
             # Preserve unverified alphanumeric codes, never map them to securities.
             # Wrong markets and broken response shapes still abort the whole slice.
@@ -274,6 +400,8 @@ def _check(name: str, day: str, frame: pd.DataFrame, params: dict[str, str]) -> 
         .all()
     ):
         raise DataValidationError("invalid fund holding identity")
+    if name in MARKET_FEEDS:
+        _market_checks(name, frame)
     if name == "block_trade":
         for col in ("price", "vol", "amount"):
             values = pd.to_numeric(frame[col], errors="coerce")
@@ -333,6 +461,8 @@ def _page_set(
     if not pages:
         return pd.DataFrame()
     result = pd.concat(pages, ignore_index=True)
+    if name == "bse_mapping" and result.n_code.duplicated().any():
+        raise DataValidationError("bse_mapping: duplicate target code")
     if feed.unique and result.duplicated(list(feed.unique)).any():
         raise DataValidationError(f"{name}: conflicting or duplicate key on {day}")
     if name == "index_weight":
@@ -356,6 +486,8 @@ def _requests(name: str, day: str, code: str | None) -> list[dict[str, str]]:
         ]
     if name == "index_member_all" and code:
         return [dict(ts_code=code, is_new=flag) for flag in ("Y", "N")]
+    if not feed.date_arg:
+        return [{}]
     params = (
         {"start_date": day, "end_date": day} if feed.date_arg == "range" else {feed.date_arg: day}
     )
@@ -401,6 +533,9 @@ def fetch_observations(
     digest = hashlib.sha256(query.encode())
     for i in order:
         digest.update(b"\n" + rows[i].encode())
+    observed_at = datetime.now(UTC)
+    if name == "bse_mapping":
+        _check_mapping_day(day, observed_at)
     observed = (
         data.iloc[order]
         .reset_index(drop=True)
@@ -411,7 +546,7 @@ def fetch_observations(
             source_rows=len(data),
             source_query=query,
             source_scope=code or "ALL",
-            observed_at_utc=datetime.now(UTC).isoformat(),
+            observed_at_utc=observed_at.isoformat(),
         )
     )
     if name in QUALITY_FEEDS:
@@ -429,6 +564,8 @@ def verify_observations(
     digest = hashlib.sha256()
     metadata: tuple[str | int, ...] = ()
     columns: list[str] = []
+    market_keys: set[tuple[object, ...]] = set()
+    targets: set[str] = set()
     try:
         for frame in frames:
             if (
@@ -456,8 +593,11 @@ def verify_observations(
                     checked_days(day, day)
                     code = None if first.source_scope == "ALL" else first.source_scope
                     check_scope((name,), code)
-                    if datetime.fromisoformat(first.observed_at_utc).tzinfo is None:
+                    observed_at = datetime.fromisoformat(first.observed_at_utc)
+                    if observed_at.tzinfo is None:
                         raise DataValidationError("observation timestamp has no timezone")
+                    if name == "bse_mapping":
+                        _check_mapping_day(day, observed_at)
                     columns = json.loads(first.source_query)["columns"]
                     if (
                         not isinstance(columns, list)
@@ -476,6 +616,8 @@ def verify_observations(
                     ):
                         raise DataValidationError("invalid observation query")
                     last = (day, version)
+                    market_keys.clear()
+                    targets.clear()
                     metadata = tuple(first[k] for k in META[3:])
                     digest = hashlib.sha256(first.source_query.encode())
                     ordinal = 0
@@ -487,6 +629,19 @@ def verify_observations(
                 ) or not all(part[k].eq(v).all() for k, v in zip(META[3:], metadata, strict=True)):
                     raise DataValidationError("mixed observation metadata or invalid ordinal")
                 extra = part.columns.difference([*columns, *META])
+                if name in MARKET_FEEDS:
+                    scope = None if first.source_scope == "ALL" else first.source_scope
+                    _check(name, day, part[columns], _requests(name, day, scope)[0])
+                    old_size = len(market_keys)
+                    market_keys.update(
+                        part[list(FEEDS[name].unique)].itertuples(index=False, name=None)
+                    )
+                    if len(market_keys) != old_size + len(part):
+                        raise DataValidationError(f"{name}: duplicate observation key")
+                    if name == "bse_mapping":
+                        targets.update(part.n_code)
+                        if len(targets) != len(market_keys):
+                            raise DataValidationError("bse_mapping: duplicate target code")
                 if name in QUALITY_FEEDS:
                     extra = extra.drop("source_quality", errors="ignore")
                     _check(name, day, part[columns], {})

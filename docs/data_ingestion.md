@@ -612,7 +612,7 @@ provider. Recover by refreshing both datasets after the source is corrected.
 
 ### Research observations
 
-The [Tushare roadmap](tushare_research_roadmap.md) identifies 17 additional
+The [Tushare roadmap](tushare_research_roadmap.md) identifies 26 additional
 points-based sources. These are **explicit research downloads**, not new
 Universe, training, Paper, accounting or production inputs. Use an isolated
 root. Neither the default eight datasets nor the research snapshot dependency
@@ -640,6 +640,15 @@ retry and pacing policy. No credential or remote error text is a CLI parameter.
 | `stk_shock`, `stk_high_shock`, `block_trade` | `trade_date` | separate event feeds, no implicit deduplication of same-day reasons or trades |
 | `top10_floatholders`, `fund_portfolio` | one exact quarter end via `period` | one stock or fund via `--source-code`; fund `ts_code` is not the held `symbol`. Publication may be later than period end |
 | `report_rc` | `report_date` | request `create_time` explicitly, not proof of signal-time availability |
+| [bse_mapping](https://tushare.pro/document/2?doc_id=375) | Shanghai today only, no date sent | acquisition and read-back require the observed Shanghai date to match the snapshot day. Unique old and new BJ codes; listing date is not the code transition date. Never inject aliases. |
+| [new_share](https://tushare.pro/document/2?doc_id=123) | one-day subscription interval | query by `ipo_date`, not listing date; `issue_date` can be unknown but cannot precede subscription. Compare YYYYMMDD and YYYY-MM-DD without changing raw values. Update revisits up to 31 days through the cutoff, bounded by the first local observation; longer gaps require explicit init. |
+| [daily_info](https://tushare.pro/document/2?doc_id=215) | `trade_date` | SH/SZ market and board identifiers, not securities. Overlapping categories cannot be summed as a security universe. |
+| [index_dailybasic](https://tushare.pro/document/2?doc_id=128) | `trade_date` | index identity (including CSI); valuation fields can be absent. |
+| [sw_daily](https://tushare.pro/document/2?doc_id=327) | `trade_date` | SW index (.SI) bars; not a point-in-time industry assignment. |
+| [margin_coll](https://tushare.pro/document/2?doc_id=541) | `trade_date` | one security via `--source-code`, not the market aggregate. Use the named endpoint, not the alternative name in the example. |
+| [moneyflow_cnt_ths](https://tushare.pro/document/2?doc_id=371) | `trade_date` | concept (.TI), native net flow in **100 million CNY** |
+| [moneyflow_ind_dc](https://tushare.pro/document/2?doc_id=344) | `trade_date` | (.DC) by content type and code, native net flow in **CNY**; industry, concept and region remain separate |
+| [limit_step](https://tushare.pro/document/2?doc_id=356) | `trade_date` from 20231113 | original positive streak count; not a limit price, fill or trading eligibility |
 
 **Window and updates.** Use both dates for init. Except snapshots and
 quarterly reports, query one calendar day at a time (including weekends;
@@ -647,9 +656,11 @@ announcements need not fall on open days), at most 31 calendar days per
 dataset and 32 pages per subquery, before bounded transport retries. The page
 size is the smaller of the configured size and the feed cap. Overlap between
 pages, unexpected identities, truncation or missing promised pages block
-that slice before writing. A cold update skips. A seeded update starts two
-calendar days before the same scope's last stored date, not before its first
-date. For longer gaps use explicit bounded init chunks. Snapshots are refreshed
+that slice before writing. A cold update skips. A seeded daily update normally
+starts two calendar days before the same scope's last stored date, not before
+its first date. For `new_share` use the longer subscription lookback above:
+newer subscriptions must not hide older listings published later. A gap beyond
+the 31-day request budget needs explicit bounded init chunks. Snapshots are refreshed
 for today only. For quarterly data set both init dates to the same quarter end;
 update requires that exact period via `--end-date` and never implies intermediate
 quarters. Request prior dates/periods explicitly to check for older revisions.
