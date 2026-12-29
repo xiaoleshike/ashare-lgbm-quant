@@ -72,6 +72,8 @@ class Boards:
             rows = [dict(**key, con_code=f"{i:06}.SZ") for i in (1, 2, 3)]
             if endpoint != "ts_member":
                 rows.append(dict(**key, con_code="000004.SZ") | {"ts_code": code.replace("1", "5")})
+            if "ts_code" in params:
+                rows = [row for row in rows if row["ts_code"] == params["ts_code"]]
         elif endpoint.endswith("_hot"):
             rows = [dict(**key, rank=1, rank_time="22:30:00", data_type=params["market"])]
             if endpoint == "dc_hot":
@@ -143,6 +145,34 @@ def test_board_day_end_to_end(tmp_path):
     }
     assert set(store.read_dataset(get_dataset_spec("limit_list_d")).limit) == {"U", "D", "Z"}
     assert not any(g.has_gaps or g.skipped for g in svc.scan_gaps(FEEDS, FIRST, NEXT))
+
+
+def test_ths_daily_suffixes_remain_distinct_across_pages_and_replay(tmp_path):
+    svc, client, store = service(tmp_path)
+    original = client.query
+    codes = ["700050.TI", "700050B.TI", "700090R.TI", "885001.TI"]
+
+    def query(endpoint, **p):
+        if endpoint != "ths_daily":
+            return original(endpoint, **p)
+        frame = pd.DataFrame(dict(ts_code=codes, trade_date=p["trade_date"], close=100.0))
+        return frame.iloc[p["offset"] : p["offset"] + p["limit"]]
+
+    client.query = query
+    spec = get_dataset_spec("ths_daily")
+    svc.init((spec.name,), FIRST, FIRST)
+    svc.update((spec.name,), FIRST)
+    assert sorted(store.read_dataset(spec).ts_code) == sorted(codes)
+    assert DataValidator(store).validate_dataset(spec).ok
+
+
+@pytest.mark.parametrize("code", ["700050X.TI", "700050BR.TI", "700050R.SH", "885001B.TI"])
+def test_ths_unverified_suffix_or_market_rejected(tmp_path, code):
+    svc, client, store = service(tmp_path)
+    client.override = lambda e, p, rows: [dict(row, ts_code=code) for row in rows]
+    with pytest.raises(DataValidationError, match="unexpected board code"):
+        svc.init(("ths_daily",), FIRST, FIRST)
+    assert not store.status(get_dataset_spec("ths_daily")).exists
 
 
 def test_partial_ths_snapshot_must_not_replace_prior_membership(tmp_path):
@@ -577,6 +607,7 @@ def test_cli_incremental_uses_real_store_and_offline_client(tmp_path, monkeypatc
         ("ts_daily", {"close": None}, "invalid close"),
         ("dc_daily", {"close": float("inf")}, "invalid close"),
         ("tdx_daily", {"ts_code": "800001.TS"}, "board code"),
+        ("ths_daily", {"ts_code": "800001.TS"}, r"board code.*800001\.TS"),
         ("dc_index", {"idx_type": "行业板块"}, "idx_type"),
         ("dc_daily", {"category": "行业板块"}, "category"),
         ("limit_list_ths", {"limit_type": "涨停池"}, "limit pool"),
@@ -584,6 +615,7 @@ def test_cli_incremental_uses_real_store_and_offline_client(tmp_path, monkeypatc
         ("ts_member", {"con_code": None}, "invalid key"),
         ("tdx_index", {"idx_count": 1.5}, "count"),
         ("ths_hot", {"ts_code": "000001.SZ"}, "unexpected market"),
+        ("ths_hot", {"ts_code": "700050B.TI"}, "unexpected market"),
         ("dc_hot", {"data_type": "人气榜"}, "unexpected ranking"),
         ("dc_hot", {"rank": 0}, "invalid rank"),
     ],
@@ -676,6 +708,182 @@ def test_daily_member_directory_not_current_ths(tmp_path, feed):
         svc.init((feed,), FIRST, FIRST)
     assert not store.status(get_dataset_spec(feed)).exists
     assert all(not e.startswith("ths_") for e, p in client.calls)
+
+
+@pytest.mark.parametrize("feed", ["dc_member", "ts_member"])
+def test_member_slices_keep_full_day_below_offset_ceiling(tmp_path, monkeypatch, feed):
+    svc, client, store = service(tmp_path)
+    monkeypatch.setattr("ashare_quant.data.board_feeds.MAX_OFFSET", 2)
+    prefix = feed.split("_")[0]
+    codes = [CODES[prefix], CODES[prefix].replace("1", "5")]
+    original = client.query
+
+    def query(endpoint, **p):
+        if endpoint == "trade_cal":
+            return original(endpoint, **p)
+        client.calls.append((endpoint, p))
+        assert p["trade_date"] == FIRST and p["offset"] <= 2
+        if endpoint == f"{prefix}_index":
+            frame = pd.DataFrame(dict(ts_code=codes, name=codes, trade_date=FIRST))
+            if prefix == "dc":
+                frame["idx_type"] = "概念板块"
+            else:
+                frame["count"] = 2
+        else:
+            assert endpoint == feed and p.get("ts_code") in codes
+            frame = pd.DataFrame(
+                dict(ts_code=p["ts_code"], trade_date=FIRST, con_code=["000001.SZ", "000002.SZ"])
+            )
+        return frame.iloc[p["offset"] : p["offset"] + p["limit"]]
+
+    client.query = query
+    svc.init((feed,), FIRST, FIRST)
+    assert [(p["ts_code"], p["offset"]) for e, p in client.calls if e == feed] == [
+        (code, offset) for code in codes for offset in (0, 2)
+    ]
+    spec = get_dataset_spec(feed)
+    assert store.read_dataset(spec).groupby("ts_code").size().to_dict() == dict.fromkeys(codes, 2)
+    assert DataValidator(store).validate_dataset(spec).ok
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "wrong_board", "schema", "overlap", "timeout", "no_page"]
+)
+def test_dc_scoped_failure_cannot_replace_previous_day(tmp_path, fault):
+    svc, client, store = service(tmp_path)
+    spec = get_dataset_spec("dc_member")
+    svc.init((spec.name,), FIRST, FIRST)
+    path = next(store.dataset_dir(spec).rglob("*.parquet"))
+    before = path.read_bytes()
+    original = client.query
+    offsets = []
+
+    def query(endpoint, **p):
+        if endpoint == "dc_index" and p["offset"] == 0:
+            frame = original(endpoint, **p)
+            return pd.concat([frame, frame.assign(ts_code="BK9999.DC")], ignore_index=True)
+        if endpoint != spec.name or p.get("ts_code") != "BK9999.DC":
+            return original(endpoint, **p)
+        offsets.append(p["offset"])
+        rows = pd.DataFrame(
+            dict(ts_code="BK9999.DC", trade_date=FIRST, con_code=["000006.SZ", "000007.SZ"])
+        )
+        if fault == "missing":
+            return rows.iloc[:0]
+        if fault == "wrong_board":
+            return rows.assign(ts_code="BK8888.DC")
+        if fault == "schema":
+            return rows.iloc[:1].assign(extra=1)
+        if not p["offset"] or fault == "overlap":
+            return rows
+        if fault == "timeout":
+            raise TushareRequestError("timeout")
+        raise TushareNoDataError("unverified terminal page")
+
+    client.query = query
+    with pytest.raises((DataValidationError, TushareRequestError)):
+        svc.init((spec.name,), FIRST, FIRST)
+    assert offsets == ([0] if fault in ("missing", "wrong_board", "schema") else [0, 2])
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("fault", ["none", "missing", "overlap", "timeout"])
+def test_tdx_mixed_page_ceiling_restarts_only_on_exhaustion(tmp_path, monkeypatch, fault):
+    svc, client, store = service(tmp_path)
+    spec = get_dataset_spec("tdx_member")
+    svc.init((spec.name,), FIRST, FIRST)
+    path = next(store.dataset_dir(spec).rglob("*.parquet"))
+    before = path.read_bytes()
+    client.calls.clear()
+    # Three concept rows fit; the fourth mixed-feed row consumes the final slot.
+    monkeypatch.setattr("ashare_quant.data.board_feeds.MAX_OFFSET", 2)
+
+    def override(endpoint, params, rows):
+        if endpoint != spec.name:
+            return rows
+        if "ts_code" in params:
+            return [] if fault == "missing" else rows
+        if not params["offset"]:
+            return [dict(r, con_code="000099.SZ") if i == 0 else r for i, r in enumerate(rows)]
+        if fault == "timeout":
+            raise TushareRequestError("timeout")
+        if fault == "overlap":
+            rows[0]["con_code"] = "000002.SZ"
+        return rows
+
+    client.override = override
+    if fault == "none":
+        svc.init((spec.name,), FIRST, FIRST)
+        assert set(store.read_dataset(spec).con_code) == {"000001.SZ", "000002.SZ", "000003.SZ"}
+    else:
+        with pytest.raises((DataValidationError, TushareRequestError)):
+            svc.init((spec.name,), FIRST, FIRST)
+        assert path.read_bytes() == before
+    calls = [(p.get("ts_code"), p["offset"]) for e, p in client.calls if e == spec.name]
+    assert calls[:2] == [(None, 0), (None, 2)]
+    rest = {"none": [0, 2], "missing": [0], "timeout": [], "overlap": []}
+    assert calls[2:] == [(CODES["tdx"], offset) for offset in rest[fault]]
+
+
+def test_dc_single_board_never_sends_offset_over_limit(tmp_path, monkeypatch):
+    svc, client, store = service(tmp_path)
+    monkeypatch.setattr("ashare_quant.data.board_feeds.MAX_OFFSET", 0)
+    with pytest.raises(DataValidationError, match="offset"):
+        svc.init(("dc_member",), FIRST, FIRST)
+    assert [p["offset"] for e, p in client.calls if e == "dc_member"] == [0]
+    assert not store.status(get_dataset_spec("dc_member")).exists
+
+
+def test_dc_large_day_is_stored_once_without_global_offset(tmp_path):
+    svc, client, store = service(tmp_path)
+    svc._settings.data.tushare_page_size = 6000
+    original = client.query
+    boards = [f"BK{i:04}.DC" for i in range(1, 19)]
+    stocks = [f"{i:06}.SZ" for i in range(6000)]
+    offsets = []
+
+    def query(endpoint, **p):
+        if endpoint == "trade_cal":
+            return original(endpoint, **p)
+        assert p["trade_date"] == FIRST
+        if endpoint == "dc_index":
+            return pd.DataFrame(
+                dict(ts_code=boards, name=boards, trade_date=FIRST, idx_type="概念板块")
+            )
+        assert endpoint == "dc_member" and p["ts_code"] in boards
+        assert p["limit"] == 6000
+        offsets.append((p["ts_code"], p["offset"]))
+        return pd.DataFrame(dict(ts_code=p["ts_code"], trade_date=FIRST, con_code=stocks)).iloc[
+            p["offset"] :
+        ]
+
+    client.query = query
+    svc.init(("dc_member",), FIRST, FIRST)
+    assert offsets == [(code, offset) for code in boards for offset in (0, 6000)]
+    spec = get_dataset_spec("dc_member")
+    assert store.status(spec).rows == 108000
+    assert DataValidator(store).validate_dataset(spec).ok
+
+
+def test_ts_published_count_kept_and_checked_against_members(tmp_path):
+    svc, client, store = service(tmp_path)
+
+    def current_count(endpoint, params, rows):
+        if endpoint == "ts_index":
+            for row in rows:
+                row["count"] = row.pop("item_size")
+        return rows
+
+    client.override = current_count
+    svc.init(("ts_index", "ts_member"), FIRST, FIRST)
+    directory = store.read_dataset(get_dataset_spec("ts_index"))
+    assert directory.loc[0, "count"] == directory.loc[0, "item_size"] == 3
+    client.override = lambda e, p, rows: (
+        [dict(row, count=2) for row in rows] if e == "ts_index" else rows
+    )
+    with pytest.raises(DataValidationError, match="count"):
+        svc.init(("ts_member",), NEXT, NEXT)
+    assert store.max_date(get_dataset_spec("ts_member")) == FIRST
 
 
 def test_overlapping_update_omitting_prior_key_preserves_partition(tmp_path):

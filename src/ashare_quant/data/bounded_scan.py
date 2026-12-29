@@ -34,6 +34,9 @@ class ParquetScan:
     ) -> None:
         self.files = files
         self.spec = spec
+        # Keep the full schema for validation, but only projected columns have
+        # file-wide null promotion resolved by file_prototype.
+        self._projection = None if columns is None else tuple(dict.fromkeys(columns))
         prototypes = []
         for path in files:
             with pq.ParquetFile(path) as parquet:  # type: ignore[no-untyped-call]
@@ -50,9 +53,15 @@ class ParquetScan:
         return list(self.prototype.columns)
 
     def frames(self, columns: Sequence[str] | None = None) -> Iterator[pd.DataFrame]:
-        """Yield bounded frames aligned to the dataset's union schema."""
+        """Read the configured projection, optionally narrowed to fewer columns."""
 
+        if columns is None:
+            columns = self._projection
         selected = self.columns if columns is None else [c for c in columns if c in self.columns]
+        if self._projection is not None and not set(selected).issubset(self._projection):
+            raise DataValidationError(
+                f"{self.spec.name}: requested columns outside scan projection"
+            )
         date = self.spec.date_column
         sample = self._datetime_sample(date) if date in selected else None
         for path, prototype in zip(self.files, self.file_prototypes, strict=True):

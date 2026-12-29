@@ -398,7 +398,7 @@ See also the [Tushare research roadmap](tushare_research_roadmap.md).
 
 | CLI dataset / Tushare specification | Slice, limits and information boundary |
 |---|---|
-| [ts_index](https://tushare.pro/document/2?doc_id=555), [ts_daily](https://tushare.pro/document/2?doc_id=556), [ts_member](https://tushare.pro/document/2?doc_id=557) | From 20250328, caps 3000/3000/6000. Directory and members around 08:30, bars around 19:00. Historical index names and classification can be **current** metadata. Check each membership count against the dated `item_size`. |
+| [ts_index](https://tushare.pro/document/2?doc_id=555), [ts_daily](https://tushare.pro/document/2?doc_id=556), [ts_member](https://tushare.pro/document/2?doc_id=557) | From 20250328, caps 3000/3000/6000. Directory and members in the morning, bars around 19:00. Historical index names and classification can be **current** metadata. Preserve the dated `count` and expose it as `item_size` for existing consumers; require agreement if both are present. Reconcile each board's membership against that count. |
 | [concept = ths_index](https://tushare.pro/document/2?doc_id=259), [concept_detail = ths_member](https://tushare.pro/document/2?doc_id=261), [ths_daily](https://tushare.pro/document/2?doc_id=260) | Latest-only A-share concept directory (one request, reject a possible 5000-row truncation) and one membership snapshot by board and requested end date (6000 per page). Do **not** project that membership into history. Dated bars (3000) include other index types; updates around 19:20 and 21:00. |
 | [dc_index](https://tushare.pro/document/2?doc_id=362), [dc_daily](https://tushare.pro/document/2?doc_id=382), [dc_member](https://tushare.pro/document/2?doc_id=363) | Request `idx_type=概念板块` for directory and quotes. Caps 5000/2000/8000. Quotes from 2020, members from 20241220. Require at least one member for each dated concept. No independent constituent total; this does not prove completeness. |
 | [tdx_index](https://tushare.pro/document/2?doc_id=376), [tdx_daily](https://tushare.pro/document/2?doc_id=378), [tdx_member](https://tushare.pro/document/2?doc_id=377) | Caps 1000/3000/3000. Concept directory, all-board quotes (no documented type filter), dated concept members from 20250328. Check against `idx_count`. Use the same day's directory for any concept-only view of quotes. |
@@ -424,9 +424,31 @@ another page after every full page. Reject oversized, overlapping, wrong-date,
 wrong-identity and schema-changing pages. A columnless response is ambiguous
 even on the first page: the SDK can return it on HTTP failure. An empty
 response with the expected key columns is distinct. A short page alone does not prove
-no provider-side truncation. Dated membership requests independently fetch that
-day's directory and page the membership feed; only dated concept keys are
-retained from mixed DC/TDX responses. No automatic fallback to the THS snapshot.
+no provider-side truncation. Dated membership requests use the same session's
+directory (fetched separately on ordinary init/update). No automatic fallback
+to the THS snapshot.
+
+The provider rejected `dc_member` with offset 102000 on the 20261225 query.
+Never request a board page with offset above 100000, and do not treat an
+offset error as a transient failure or a terminal page. For DC, request
+`trade_date` plus one `ts_code` per dated concept, restarting pagination at
+zero and verifying the returned code. Budget at least one member request
+per concept per session, not a single request per session. TS/TDX use
+the same split when the directory counts would leave no room for a final
+short page. The mixed TDX feed can exceed that estimate. If its last allowed
+page is full, discard the entire mixed slice and restart each concept at
+offset zero, then reconcile against each dated `idx_count`. Do not try the
+next illegal offset, reuse partial pages, or retry validation/transport errors
+as a different scope. For mixed TDX daily responses retain only dated concept keys.
+A split request still has to pass every per-page, per-board and whole-day
+check before storage. If the directory and quotes already succeeded,
+repeat only `init --dataset dc_member` with the original dates and storage
+root, then run `gaps` and `validate`. Do not append individual pages.
+
+Only THS all-index daily bars also accept six-digit 700-series codes with
+a B or R before the .TI suffix. The date-scoped feed and single-code
+lookups returned these identities verbatim. Keep them distinct from numeric
+codes. Neither the THS concept snapshot nor its hot list gains this exception.
 
 Buffer one complete session per dataset before atomically replacing the affected
 monthly partition. Base key: `trade_date,ts_code`; members add `con_code`;
@@ -460,6 +482,69 @@ coverage before any expansion. After acceptance, a separate increment can use
 `data --storage-root .local/board-pilot/raw update --dataset ts_index --dataset ts_daily --dataset ts_member --end-date 20261218 --repair-gaps`
 with the same CLI prefix. Exercise the remaining providers separately before
 canonical opt-in.
+
+#### Resumable board segments
+
+`data board-backfill` is separate from revision-aware `init` and `update`.
+Use a dedicated isolated storage root, not the canonical root or one inside it.
+Redirected calendar partitions, board partitions and checkpoint paths are
+rejected before any request or segment write.
+The configured production lock still applies. Schedule individual segments in
+tmux outside production hours. Stop on a failed segment. Neither the command
+nor this example schedules a subsequent segment.
+
+Example for five sessions, only after operator authorization:
+
+```bash
+set -euo pipefail
+cd /home/zhangkangle/workspaces/ashare-lgbm-quant
+root=.local/board-history-v1
+mkdir -p "$root/logs"
+log=$(mktemp "$root/logs/segment-20261221-20261225.XXXXXX")
+args=(.venv/bin/ashare-quant --config config/default.yaml data --storage-root "$root" board-backfill
+      --start-date 20261221 --end-date 20261225)
+for name in ts_index ts_daily ts_member dc_index dc_daily dc_member \
+            tdx_index tdx_daily tdx_member ths_daily ths_hot dc_hot limit_list_ths limit_list_d; do
+    args+=(--dataset "$name")
+done
+git rev-parse HEAD | tee "$log"
+for mode in execute verify; do
+    run=("${args[@]}")
+    if [[ $mode == execute ]]; then run+=(--execute); fi
+    printf '%q ' "${run[@]}" | tee -a "$log"
+    printf '\n' | tee -a "$log"
+    set +e
+    "${run[@]}" 2>&1 | tee -a "$log"
+    rc=("${PIPESTATUS[@]}")
+    set -e
+    printf 'mode=%s task=%s logger=%s\n' "$mode" "${rc[@]}" | tee -a "$log"
+    [[ ${rc[0]} == 0 && ${rc[1]} == 0 ]] || exit 1
+done
+```
+
+- One to seven calendar days, explicit datasets, at least one open session.
+  Repeated invocations release the production lock between segments. Do not
+  start before a feed's inception. Select subsets to bound cost. TS/DC/TDX
+  daily bars and membership automatically include the corresponding directory.
+- Without `--execute`, verify local evidence only. With it, fill calendar
+  coverage if needed. Each validated dataset/day is staged and renamed into
+  `.board-checkpoints/<dataset>/<YYYYMMDD>/` with a byte hash, scope and
+  directory binding. Partial pages are not cached. A failed day restarts from
+  the beginning of that dataset/day; rerun the same segment to resume. Missing
+  cache data cannot be certified from the final table alone. Existing damaged
+  checkpoints block reuse; investigate rather than automatically replacing them.
+- A segment buffers up to a week for one dataset and writes missing dates once
+  per affected monthly partition, not once per day. Existing rows must agree.
+  Budget for the monthly merge, staging and retained checkpoints. Completed
+  datasets may remain after a failure; this is not a multi-dataset transaction.
+  A PASS requires exact read-back and membership/quote checks against the
+  dated directory. Confirm `sessions` and `rows` for every returned dataset
+  and `fetched=0` on independent verification. Run ordinary `gaps` and
+  `validate` at milestone boundaries. Do not mix backfill checkpoints with
+  later revisions in the same root. They are restart data, not signed snapshots.
+- This validates storage and observed coverage, **not** absence of vendor
+  cross-section gaps or continuity of every price. See the
+  [THS comparison and limitations](tushare_research_roadmap.md#ths-20261225).
 
 **THS snapshots.** Use `--refresh-snapshots` with both names and an explicit
 `--end-date` for a completed session. The directory is current, not as-of.

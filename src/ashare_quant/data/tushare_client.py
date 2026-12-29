@@ -259,6 +259,7 @@ class TushareClient:
         text = str(error).lower()
         markers = (
             "参数校验失败",
+            "offset不能大于",
             "必填参数",
             "至少填写一个",
             "至少输入一个",

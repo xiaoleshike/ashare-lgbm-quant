@@ -236,7 +236,7 @@ class DataIngestionService:
             raise DataValidationError(f"{spec.name} invalid seed dates")
         if end < seed.min_date:
             return [DownloadResult(spec.name, skipped=True, message="before seed")]
-        days = self._board_sessions(spec, seed.min_date, end)
+        days = self.board_sessions(spec, seed.min_date, end)
         prior = [day for day in days if day <= seed.max_date]
         if (
             not prior
@@ -445,7 +445,7 @@ class DataIngestionService:
             )
 
         if spec.fetch_mode == "board_day":
-            open_dates = self._board_sessions(spec, start_date, end_date)
+            open_dates = self.board_sessions(spec, start_date, end_date)
         else:
             open_dates = self._open_dates(start_date, end_date, bootstrap=bootstrap_calendar)
         if not open_dates:
@@ -538,7 +538,7 @@ class DataIngestionService:
             return self._repair_index_gaps(spec, report)
         if spec.fetch_mode == "board_day":
             return sum(
-                self._store.write(spec, self._board_day(spec, day)) for day in report.missing_dates
+                self._store.write(spec, self.board_day(spec, day)) for day in report.missing_dates
             )
         if spec.fetch_mode != "trade_date":
             return 0
@@ -832,8 +832,8 @@ class DataIngestionService:
             yield self._ths_membership(spec, start_date, end_date)
             return
         if spec.fetch_mode == "board_day":
-            for day in self._board_sessions(spec, start_date, end_date):
-                yield self._board_day(spec, day)
+            for day in self.board_sessions(spec, start_date, end_date):
+                yield self.board_day(spec, day)
             return
         if spec.fetch_mode == "trade_date":
             for trade_date in self._open_dates(start_date, end_date):
@@ -883,7 +883,7 @@ class DataIngestionService:
             return
         raise ValueError(f"Unsupported fetch mode: {spec.fetch_mode}")
 
-    def _board_sessions(self, spec: DatasetSpec, start: str, end: str) -> tuple[str, ...]:
+    def board_sessions(self, spec: DatasetSpec, start: str, end: str) -> tuple[str, ...]:
         start = max(start, spec.first_available_date or start)
         if start > end:
             return ()
@@ -899,9 +899,15 @@ class DataIngestionService:
             )
         return tuple(sorted(cal.loc[flags.eq(1), "cal_date"]))
 
-    def _board_day(self, spec: DatasetSpec, day: str) -> DataFrame:
+    def board_day(
+        self, spec: DatasetSpec, day: str, *, directory: DataFrame | None = None
+    ) -> DataFrame:
         frame = fetch_board_day(
-            self._get_client(), spec, day, self._settings.data.tushare_page_size
+            self._get_client(),
+            spec,
+            day,
+            self._settings.data.tushare_page_size,
+            directory=directory,
         )
         if frame.empty:
             self._handle_empty_fetch(spec, day)

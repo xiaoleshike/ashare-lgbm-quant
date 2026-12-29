@@ -11,6 +11,7 @@ import pytest
 
 from ashare_quant.data import bounded_scan
 from ashare_quant.data.datasets import get_dataset_spec
+from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.share_float_observations import capture_observations
 from ashare_quant.data.storage import ParquetDataStore
 from ashare_quant.data.validation import DataValidator
@@ -134,6 +135,42 @@ def test_status_uses_footers_or_only_date_projection(tmp_path, monkeypatch):
     monkeypatch.setattr(pq.ParquetFile, "iter_batches", batches)
     assert store.max_date(spec) == "20240102"
     assert calls
+
+
+@pytest.mark.parametrize("statistics", [True, False])
+def test_gap_scan_skips_nullable_integer_payload(tmp_path, monkeypatch, statistics):
+    store = ParquetDataStore(tmp_path)
+    spec = get_dataset_spec("limit_list_d")
+    path = store.dataset_dir(spec) / "year=2026/month=12/data.parquet"
+    path.parent.mkdir(parents=True)
+    table = pa.table(
+        {
+            "trade_date": ["20261224", "20261225", "20261225"],
+            "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+            "limit": ["D", "U", "Z"],
+            "limit_times": pa.array([2, 1, None], type=pa.int64()),
+        }
+    )
+    pq.write_table(table, path, write_statistics=statistics, row_group_size=2)
+    original = pq.ParquetFile.iter_batches
+    reads = []
+
+    def batches(self, *args, **kwargs):
+        reads.append(kwargs["columns"])
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", batches)
+    monkeypatch.setattr(bounded_scan, "BATCH_ROWS", 1)
+    assert store.present_dates(spec, "20261225", "20261225") == {"20261225"}
+    assert reads == [["trade_date"]]
+
+    # The validator still needs the full schema, and full reads retain the null.
+    scan = bounded_scan.ParquetScan([path], spec, ["trade_date"])
+    assert scan.columns == table.column_names
+    with pytest.raises(DataValidationError, match="outside scan projection"):
+        next(scan.frames(["limit_times"]))
+    full = pd.concat(bounded_scan.ParquetScan([path], spec).frames(), ignore_index=True)
+    pd.testing.assert_frame_equal(full, table.to_pandas())
 
 
 def _observations():

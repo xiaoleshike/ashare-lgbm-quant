@@ -24,6 +24,7 @@ from ashare_quant.cli.economic_events import add_economic_parsers, run_economic_
 from ashare_quant.cli.economic_review import COMMANDS as ECONOMIC_REVIEW_COMMANDS
 from ashare_quant.cli.economic_review import add_review_parsers, run_review_command
 from ashare_quant.config import AppSettings, load_settings
+from ashare_quant.data.board_backfill import BOARD_DATASETS, backfill_boards
 from ashare_quant.data.datasets import ALL_DATASETS, DEFAULT_DATASETS, get_dataset_spec
 from ashare_quant.data.exceptions import DataIngestionError, DataValidationError
 from ashare_quant.data.ingestion import DataIngestionService, GapReport, build_store
@@ -232,6 +233,14 @@ def add_data_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     add_economic_parsers(data_subparsers)
     add_review_parsers(data_subparsers)
     add_announcement_parsers(data_subparsers)
+
+    backfill = data_subparsers.add_parser(
+        "board-backfill", help="Verify or resume an isolated 1..7 calendar day board segment."
+    )
+    backfill.add_argument("--dataset", action="append", choices=BOARD_DATASETS, required=True)
+    backfill.add_argument("--start-date", required=True)
+    backfill.add_argument("--end-date", required=True)
+    backfill.add_argument("--execute", action="store_true", help="Allow downloads and writes.")
 
     init_parser = data_subparsers.add_parser("init", help="Run full historical data download.")
     add_dataset_args(init_parser)
@@ -1456,7 +1465,7 @@ def run_data_command(args: argparse.Namespace) -> int:
 
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
-    if args.data_command in {"init", "update"}:
+    if args.data_command in {"init", "update", "board-backfill"}:
         return run_production_cli_command(
             lambda: _run_data_command(args, settings),
             lock_path=configured_production_lock_path(settings.paths.runs),
@@ -1491,6 +1500,26 @@ def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
             print(f"economic evidence failed: {error}", file=sys.stderr)
             return 2
     store = build_store(args.storage_root, settings)
+
+    if args.data_command == "board-backfill":
+        root = store.root.resolve()
+        raw = settings.paths.parquet_store.resolve()
+        if not args.storage_root or root.is_relative_to(raw) or raw.is_relative_to(root):
+            print("board-backfill requires an isolated --storage-root", file=sys.stderr)
+            return 2
+        try:
+            report = backfill_boards(
+                DataIngestionService(settings, store),
+                tuple(args.dataset),
+                args.start_date,
+                args.end_date,
+                execute=args.execute,
+            )
+        except (DataIngestionError, OSError, ValueError, KeyError) as error:
+            print(f"board backfill failed: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps({"segment_validation": "PASS", "datasets": report}, sort_keys=True))
+        return 0
 
     if args.data_command == "research-source-snapshot-create":
         source_root = (
