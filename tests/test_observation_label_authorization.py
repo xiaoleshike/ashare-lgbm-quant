@@ -112,6 +112,8 @@ def market(case, monkeypatch):
     c.pins = replace(c.pins, release_version=meta["digest"])
     for name in ("daily", "adj_factor"):
         files = sorted((c.raw / name).rglob("*.parquet"))
+        if len(files) == 1:
+            continue  # The complete short cohort already fits in the first partition.
         all_rows = pd.concat([pd.read_parquet(f) for f in files])
         all_rows[all_rows.trade_date < tail_day].to_parquet(files[0], index=False)
         all_rows[all_rows.trade_date >= tail_day].to_parquet(files[-1], index=False)

@@ -419,10 +419,60 @@ the seal exists; never invoke this check from that stage. No date override.
    config. It uses neither live raw partitions nor the active release pointer.
    A producer change requires explicit compatibility review.
 
-Archive validation can pass after expiry. A comparison reader must additionally
-call `require_authorization` with independent pins and horizon **on that same
-day**. The function checks scope and time; it does not generate labels. A future
-comparison consumer must verify the pinned inputs under lock, rebuild and rank
-the entire signal population before projection, and keep both versions separate.
-Publication of such comparisons or any change to live consumers requires a
-separate review and authorization.
+### Authorized dual-track comparison (manual, isolated)
+
+Archive validation can pass after expiry. Only a separate, approved operator
+run may generate a comparison. The CLI calls `require_authorization` under the
+shared production snapshot lock **on the maturity day in Shanghai**, including
+on retries. A preview, successful feature release or retrospective H60 result
+cannot substitute for the exact grant. Do not issue or consume a grant for a
+failed run, an unsealed day or a prior maturity date. Do not rerun selection
+or Paper to obtain a grant.
+
+Supply the same six independent values used in the preview, plus the exact
+authorization path and its externally recorded manifest SHA256. Do not select
+an authorization by scanning directories. In the following example the shell
+variables are required inputs, not defaults:
+
+```bash
+.venv/bin/ashare-quant --config config/default.yaml monitor label-revision-compare \
+  --as-of "${DAY:?}" --horizon "${HORIZON:?}" --run-id "${RUN_ID:?}" \
+  --receipt-sha256 "${RECEIPT_SHA:?}" --observation-manifest-sha256 "${OBS_SHA:?}" \
+  --release-version "${VERSION:?}" --authorization "${GRANT:?}" \
+  --authorization-manifest-sha256 "${GRANT_SHA:?}"
+```
+
+Record the returned `artifact` and `manifest_sha256` independently. Validate
+that exact output, even after expiry, without issuing another permission:
+
+```bash
+.venv/bin/ashare-quant --config config/default.yaml monitor label-revision-compare-validate \
+  --artifact "${COMPARISON:?}" --manifest-sha256 "${COMPARISON_SHA:?}"
+```
+
+The `observation_label_comparison_v1` artifact lives only under
+`paths.reports/research_observation_label_comparisons`. Both commands replay
+the sealed publication, observation, grant, versioned factor parent, patch
+and frozen tail. Neither reads current raw quotes or an active release pointer.
+Missing or incompatible parents, code, configuration or hashes block replay.
+There is no fallback to a different session, horizon or factor version.
+
+- `cross_section.parquet` retains both statuses, prices, returns, percentiles
+  and quantiles for the full eligible **frozen** signal population. It is
+  not the entire exchange. Rank before projection, including unpredicted rows.
+- `prediction_links.parquet` links each original prediction key to one security
+  within that single date and horizon. Reconcile model counts and identities.
+  Only `adjustment_chain_conflict` may become available; other exclusions and
+  their nulls stay visible. Original dates, benchmark for previously available
+  rows and the original frozen labels must replay exactly.
+- `summary.json` separates recovered securities from recovered model keys.
+  `changed_previously_available` counts changes among originally available
+  predicted securities, once per security. The corresponding full-section
+  counts include unpredicted securities. A rank change need not imply a
+  return change. Review both, including changes to existing finite labels.
+
+This is not a production observation or a replacement for an existing label.
+The scheduler, ordinary observation readers and downstream consumers do not
+load this directory. Even successful validation grants no training, promotion,
+trading, historical recovery or production switch. Review actual paired results
+before proposing any separate reader policy and prospective effective date.

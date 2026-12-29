@@ -32,7 +32,9 @@ def _json(path):
 @pytest.fixture
 def case(tmp_path, monkeypatch, request):
     service, sessions, _ = automatic_observation_fixture(tmp_path, monkeypatch)
-    days = list(sessions[:62])
+    scenario = getattr(request, "param", None)
+    horizon = scenario if isinstance(scenario, int) else 60
+    days = list(sessions[: horizon + 2])
     day = days[-1]
     raw = tmp_path / "raw"
     processed = tmp_path / "processed"
@@ -46,12 +48,15 @@ def case(tmp_path, monkeypatch, request):
         [(d, k) for d in days for k in ("000001.SZ", "000002.SZ")], columns=adj.KEYS
     )
     factors = keys.assign(adj_factor=1.0)
-    factors.loc[(keys.ts_code == "000001.SZ") & (keys.trade_date == days[25]), "adj_factor"] = 2.0
+    broken = days[min(25, horizon // 2)]
+    factors.loc[(keys.ts_code == "000001.SZ") & (keys.trade_date == broken), "adj_factor"] = 2.0
     daily = keys.assign(
         open=10.0, high=11.0, low=9.0, close=10.0, pre_close=10.0, vol=20.0, amount=50.0
     )
-    daily.loc[(keys.ts_code == "000002.SZ") & (keys.trade_date == day), "open"] = 11.0
-    if getattr(request, "param", None) == "missing_exit":
+    daily.loc[(keys.ts_code == "000002.SZ") & (keys.trade_date == day), "open"] = (
+        11.0 if horizon == 60 else 9.0
+    )
+    if scenario == "missing_exit":
         daily = daily.loc[~((daily.ts_code == "000002.SZ") & (daily.trade_date == day))]
     frames = {
         "daily": daily,
@@ -176,6 +181,8 @@ def case(tmp_path, monkeypatch, request):
     # Exercise the real partition reader on the cutoff, not a hand-fed tail.
     for name in ("daily", "adj_factor"):
         leaf = raw / name / "year=2024" / f"month={day[4:6]}"
+        if day[:6] == days[0][:6]:
+            continue
         leaf.mkdir()
         table = frames[name]
         table[table.trade_date == day].to_parquet(leaf / "data.parquet", index=False)

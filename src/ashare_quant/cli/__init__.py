@@ -1132,6 +1132,12 @@ def add_monitor_parser(
     )
     authorization.add_argument("--horizon", required=True, type=int, choices=(5, 10, 20, 60))
     authorization.add_argument("--decision", type=Path, help="Explicit operator review JSON.")
+    revision = commands.add_parser(
+        "label-revision-compare", help="Compare one authorized cohort in research isolation."
+    )
+    revision.add_argument("--horizon", required=True, type=int, choices=(5, 10, 20, 60))
+    revision.add_argument("--authorization", required=True, type=Path)
+    revision.add_argument("--authorization-manifest-sha256", required=True)
     for name in (
         "as-of",
         "run-id",
@@ -1141,6 +1147,12 @@ def add_monitor_parser(
     ):
         compare.add_argument(f"--{name}", required=True)
         authorization.add_argument(f"--{name}", required=True)
+        revision.add_argument(f"--{name}", required=True)
+    revision_check = commands.add_parser(
+        "label-revision-compare-validate", help="Replay an archived dual-track comparison."
+    )
+    revision_check.add_argument("--artifact", required=True, type=Path)
+    revision_check.add_argument("--manifest-sha256", required=True)
     permit_check = commands.add_parser(
         "label-revision-authorization-validate", help="Rebuild one archived comparison permit."
     )
@@ -3853,18 +3865,22 @@ def run_monitor_command(args: argparse.Namespace) -> int:
             print(f"label revision authorization failed: {error}", file=sys.stderr)
             return 2
         return 0
-    if args.monitor_command in {"historical-label-compare", "historical-label-validate"}:
+    if args.monitor_command in {
+        "historical-label-compare",
+        "historical-label-validate",
+        "label-revision-compare",
+        "label-revision-compare-validate",
+    }:
         from ashare_quant.models.shadow.storage import file_sha256
+        from ashare_quant.monitoring import historical_labels, observation_label_comparison
         from ashare_quant.monitoring.historical_label_sources import LabelPins
-        from ashare_quant.monitoring.historical_labels import (
-            publish_comparison,
-            validate_comparison,
-        )
 
         config = Path(effective_config_path(args.config))
+        historical = args.monitor_command.startswith("historical-")
         try:
-            if args.monitor_command == "historical-label-validate":
-                validate_comparison(settings, config, args.artifact, args.manifest_sha256)
+            if args.monitor_command.endswith("-validate"):
+                reader = historical_labels if historical else observation_label_comparison
+                reader.validate_comparison(settings, config, args.artifact, args.manifest_sha256)
                 print(json.dumps({"artifact": str(args.artifact), "validation": "PASS"}))
             else:
                 request = LabelPins(
@@ -3874,7 +3890,17 @@ def run_monitor_command(args: argparse.Namespace) -> int:
                     args.observation_manifest_sha256,
                     args.release_version,
                 )
-                output = publish_comparison(settings, config, request)
+                if historical:
+                    output = historical_labels.publish_comparison(settings, config, request)
+                else:
+                    output = observation_label_comparison.publish_comparison(
+                        settings,
+                        config,
+                        request,
+                        args.horizon,
+                        args.authorization,
+                        args.authorization_manifest_sha256,
+                    )
                 print(
                     json.dumps(
                         {
@@ -3887,7 +3913,8 @@ def run_monitor_command(args: argparse.Namespace) -> int:
             print(str(error), file=sys.stderr)
             return 3
         except (DataValidationError, OSError, ValueError, KeyError, TypeError) as error:
-            print(f"historical label comparison failed: {error}", file=sys.stderr)
+            kind = "historical" if historical else "authorized"
+            print(f"{kind} label comparison failed: {error}", file=sys.stderr)
             return 2
         return 0
     if args.monitor_command in {"historical-supplement", "historical-supplement-validate"}:
