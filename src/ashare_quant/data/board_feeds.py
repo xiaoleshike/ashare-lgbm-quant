@@ -124,7 +124,7 @@ def _slice(
             break
         if len(frame) > size:
             raise DataValidationError(f"{spec.name} exceeded page size on {day}")
-        if membership and len(frame) < size and frame.attrs.get("has_more"):
+        if len(frame) < size and frame.attrs.get("has_more"):
             raise DataValidationError(f"{spec.name} incomplete short page on {day}")
         # The SDK may also return a columnless frame on HTTP failure. Never
         # interpret that as proof of an empty date, last page or empty pool.

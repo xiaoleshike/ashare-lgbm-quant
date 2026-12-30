@@ -12,6 +12,7 @@ from pathlib import Path
 import pandas as pd
 
 from ashare_quant.config import AppSettings
+from ashare_quant.data import paged_observations as paged
 from ashare_quant.data import research_feeds
 from ashare_quant.data.board_feeds import (
     check_ths_directory,
@@ -94,6 +95,7 @@ class DataIngestionService:
         self._store = store or build_store(None, settings)
         self._client = client
         self._research_client = client
+        self._observation_client = client
         self._api_factory = api_factory
 
     @property
@@ -168,6 +170,7 @@ class DataIngestionService:
             name: self._store.status(spec)
             for name in dataset_names
             if (spec := get_dataset_spec(name)).requires_bounded_init
+            and spec.fetch_mode != "paged_events"
             and name not in research_feeds.FEEDS
         }
         unseeded = {name for name, seed in seeds.items() if seed.max_date is None}
@@ -196,6 +199,19 @@ class DataIngestionService:
                 continue
             if spec.fetch_mode == "board_day":
                 results.extend(self._update_board(spec, seeds[name], end, repair_gaps))
+                continue
+            if spec.fetch_mode == "paged_events":
+                results.append(self._update_events(spec, end))
+                continue
+            if spec.fetch_mode == "paged_options":
+                if self._store.status(spec).exists and self._should_skip_snapshot_refresh(
+                    spec, refresh_snapshots
+                ):
+                    results.append(
+                        DownloadResult(name, skipped=True, message="snapshot already exists")
+                    )
+                else:
+                    results.append(self._download_dataset(spec, end, end))
                 continue
             if repair_gaps:
                 results.extend(
@@ -384,10 +400,77 @@ class DataIngestionService:
             + (f"; {audit.summary()}" if audit.days else ""),
         )
 
+    def _update_events(self, spec: DatasetSpec, end: str) -> DownloadResult:
+        research_feeds.checked_days(end, end)
+        by_month = self._store.observation_partitions(spec)
+        if not by_month:
+            return DownloadResult(spec.name, skipped=True, message="requires bounded event init")
+        # Latest requested day can have zero events. Legacy maxima only bound the
+        # transition window; they never certify earlier query coverage.
+        if not spec.date_column:
+            raise DataValidationError(f"{spec.name}: missing event date column")
+        latest = paged.read_partition(spec, by_month[max(by_month)])
+        dates = set(latest[spec.date_column]).union(paged.verified_days(spec, latest))
+        if not dates:
+            raise DataValidationError(f"{spec.name}: no dated seed")
+        last = max(dates)
+        if last > end:
+            return DownloadResult(spec.name, skipped=True, message="before stored event watermark")
+        prior = (datetime.strptime(last, "%Y%m%d") - timedelta(days=6)).strftime("%Y%m%d")
+        # The first day of a short seed can be in the previous partition.
+        first_month = min(by_month)
+        if first_month != max(by_month) and first_month == prior[:6]:
+            first = paged.read_partition(spec, by_month[first_month])
+            dates.update(first[spec.date_column])
+            dates.update(paged.verified_days(spec, first))
+        start = max(min(dates), prior) if first_month >= prior[:6] else prior
+        if (
+            datetime.strptime(end, "%Y%m%d") - datetime.strptime(start, "%Y%m%d")
+        ).days >= research_feeds.MAX_DAYS:
+            raise DataValidationError(
+                f"{spec.name}: stale event watermark; use bounded init {start}..{end}"
+            )
+        return self._download_dataset(spec, start, end)
+
+    def _download_observations(self, spec: DatasetSpec, start: str, end: str) -> DownloadResult:
+        self._store.observation_partitions(spec)
+        if self._observation_client is None:
+            from ashare_quant.data.research_transport import ObservationTransport
+
+            self._observation_client = self._make_client(self._api_factory or ObservationTransport)
+        size = self._settings.data.tushare_page_size
+        written = queries = empty = 0
+        try:
+            if spec.fetch_mode == "paged_options":
+                batch = paged.fetch(self._observation_client, spec, size)
+                written = self._store.replace_snapshot(spec, batch)
+                queries = len(paged.EXCHANGES)
+            else:
+                for month in iter_months(start, end):
+                    month_end = f"{month}{monthrange(int(month[:4]), int(month[4:]))[1]:02d}"
+                    days = research_feeds.checked_days(
+                        max(start, month + "01"), min(end, month_end)
+                    )
+                    frames = [paged.fetch(self._observation_client, spec, size, d) for d in days]
+                    written += self._store.write_event_month(spec, month, frames)
+                    queries += len(days)
+                    empty += sum(f.empty for f in frames)
+        except TusharePermissionError as error:
+            return DownloadResult(
+                spec.name, written, skipped=True, message=str(error), refresh_failed=True
+            )
+        return DownloadResult(
+            spec.name,
+            written,
+            message=f"verified_queries={queries}; empty_queries={empty}; raw observations only",
+        )
+
     def _download_dataset(
         self, spec: DatasetSpec, start_date: str, end_date: str
     ) -> DownloadResult:
         rows_written = 0
+        if spec.fetch_mode in {"paged_events", "paged_options"}:
+            return self._download_observations(spec, start_date, end_date)
         try:
             if spec.name in {"concept", "concept_detail"}:
                 return self._refresh_snapshot(spec, start_date, end_date)
@@ -439,6 +522,23 @@ class DataIngestionService:
                 )
             start_date = max(first, start_date or first)
         start_date = start_date or self._settings.data.default_start_date
+        if spec.fetch_mode == "paged_events" and not bootstrap_calendar:
+            for day in (start_date, end_date):
+                research_feeds.checked_days(day, day)
+            if start_date > end_date:
+                raise DataValidationError("invalid event gap range")
+            expected = tuple(pd.date_range(start_date, end_date).strftime("%Y%m%d"))
+            observed: set[str] = set()
+            for path in self._store._dataset_files_for_range(spec, start_date, end_date):
+                observed.update(paged.verified_days(spec, paged.read_partition(spec, path)))
+            return GapReport(
+                spec.name,
+                start_date,
+                end_date,
+                len(expected),
+                missing_dates=tuple(d for d in expected if d not in observed),
+                message="calendar-day query receipts, not evidence of economic completeness",
+            )
         if not self._supports_gap_detection(spec):
             return GapReport(
                 spec.name,

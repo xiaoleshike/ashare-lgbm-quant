@@ -34,6 +34,7 @@ from ashare_quant.data.research_source_snapshot import (
     materialize_research_source_snapshot,
     research_rebuild_datasets,
 )
+from ashare_quant.data.security_coverage import REFERENCES, security_coverage
 from ashare_quant.data.security_identity import (
     SecurityIdentityResolver,
     scan_cross_source_identity,
@@ -234,6 +235,10 @@ def add_data_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     add_review_parsers(data_subparsers)
     add_announcement_parsers(data_subparsers)
 
+    coverage = data_subparsers.add_parser("coverage", help="Compare security/session keys offline.")
+    coverage.add_argument("--dataset", action="append", choices=tuple(REFERENCES), required=True)
+    coverage.add_argument("--start-date", required=True)
+    coverage.add_argument("--end-date", required=True)
     backfill = data_subparsers.add_parser(
         "board-backfill", help="Verify or resume an isolated 1..7 calendar day board segment."
     )
@@ -1501,7 +1506,37 @@ def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
             return 2
     store = build_store(args.storage_root, settings)
 
+    if args.data_command == "coverage":
+        from dataclasses import asdict
+
+        import duckdb
+
+        from ashare_quant.orchestration.lock import production_snapshot
+
+        try:
+            with production_snapshot(settings.paths.runs):
+                rows = security_coverage(
+                    store,
+                    SecurityIdentityResolver.from_path(settings.security_identity.mapping_path),
+                    args.dataset,
+                    args.start_date,
+                    args.end_date,
+                )
+        except (
+            DataValidationError,
+            duckdb.Error,
+            OSError,
+            ValueError,
+            ProductionLockError,
+        ) as error:
+            print(f"coverage unavailable: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps({"coverage": [asdict(row) for row in rows]}, sort_keys=True))
+        return int(any(row.severity != "OK" for row in rows))
+
     if args.data_command == "board-backfill":
+        from ashare_quant.data.research_transport import BoardBackfillTransport
+
         root = store.root.resolve()
         raw = settings.paths.parquet_store.resolve()
         if not args.storage_root or root.is_relative_to(raw) or raw.is_relative_to(root):
@@ -1509,7 +1544,7 @@ def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
             return 2
         try:
             report = backfill_boards(
-                DataIngestionService(settings, store),
+                DataIngestionService(settings, store, api_factory=BoardBackfillTransport),
                 tuple(args.dataset),
                 args.start_date,
                 args.end_date,
@@ -1987,7 +2022,11 @@ def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
         print_gap_reports(reports)
         return 1 if any(report.has_gaps for report in reports) else 0
 
-    validator = DataValidator(store, mapping_path=settings.security_identity.mapping_path)
+    validator = DataValidator(
+        store,
+        mapping_path=settings.security_identity.mapping_path,
+        cutoff=getattr(args, "end_date", None),
+    )
     if args.data_command == "validate":
         results = validator.validate_all(dataset_names)
         print_validation_results(results)
@@ -2025,6 +2064,9 @@ def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
     validation_results = validator.validate_all(dataset_names, downloads=download_results)
     append_validation_results(settings.paths.data_quality_logs, validation_results)
     for validation in validation_results:
+        for warning in validation.warnings:
+            if warning.startswith(("SECURITY_COVERAGE", "SOURCE_COMPLETENESS_UNVERIFIED")):
+                print(warning, file=sys.stderr)
         if not validation.ok:
             for message in validation.errors:
                 print(message, file=sys.stderr)

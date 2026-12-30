@@ -18,7 +18,7 @@ def test_cli_isolated_only_and_locked(tmp_path, monkeypatch, capsys):
     root = tmp_path / "pilot"
     svc, client, _ = service(root)
     monkeypatch.setattr(cli, "load_settings", lambda _: settings)
-    monkeypatch.setattr(cli, "DataIngestionService", lambda *args: svc)
+    monkeypatch.setattr(cli, "DataIngestionService", lambda *args, **kwargs: svc)
     args = ["board-backfill", "--dataset", "ts_daily", "--start-date", FIRST, "--end-date", NEXT]
     command = ["data", "--storage-root", str(root), *args]
     assert cli.main(["data", *args, "--execute"]) == 2
@@ -31,6 +31,55 @@ def test_cli_isolated_only_and_locked(tmp_path, monkeypatch, capsys):
     assert cli.main(command) == 0
     assert not client.calls
     assert '"segment_validation": "PASS"' in capsys.readouterr().out
+
+
+def test_board_cli_uses_https_for_calendar_and_slices(tmp_path, monkeypatch):
+    from pydantic import SecretStr
+
+    settings = load_settings("config/default.yaml")
+    settings.paths.runs = tmp_path / "runs"
+    settings.tushare_token = SecretStr("fixture")
+    settings.data.retry_attempts = 1
+    monkeypatch.setattr(cli, "load_settings", lambda _: settings)
+    monkeypatch.setattr(
+        "ashare_quant.data.tushare_client.ts.pro_api", lambda *_: pytest.fail("SDK")
+    )
+    _, fake, _ = service(tmp_path)
+
+    def post(body):
+        assert bool(body["fields"]) == (body["api_name"] == "trade_cal")
+        return fake.query(body["api_name"], **body["params"])
+
+    monkeypatch.setattr("ashare_quant.data.research_transport._post", post)
+    args = [
+        "data",
+        "--storage-root",
+        str(tmp_path / "pilot"),
+        "board-backfill",
+        "--dataset",
+        "ts_member",
+        "--start-date",
+        FIRST,
+        "--end-date",
+        FIRST,
+    ]
+    assert cli.main([*args, "--execute"]) == 0
+    assert [name for name, _ in fake.calls] == ["trade_cal", "ts_index", "ts_member"]
+    fake.calls.clear()
+    assert cli.main(args) == 0
+    assert not fake.calls
+
+    def truncated(body):
+        response = post(body)
+        if body["api_name"] == "ts_index":
+            response.attrs["has_more"] = True
+        return response
+
+    monkeypatch.setattr("ashare_quant.data.research_transport._post", truncated)
+    args[2] = str(tmp_path / "truncated")
+    assert cli.main([*args, "--execute"]) != 0
+    assert [name for name, _ in fake.calls] == ["trade_cal", "ts_index"]
+    assert not (tmp_path / "truncated" / ".board-checkpoints").exists()
 
 
 @pytest.mark.parametrize(

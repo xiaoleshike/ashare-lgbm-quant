@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from statistics import median
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import duckdb
 import pandas as pd
 
 from ashare_quant.config.settings import AppSettings, ProductionFreshnessSettings
@@ -17,6 +18,7 @@ from ashare_quant.data.datasets import get_dataset_spec
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.ingestion import DataIngestionService
 from ashare_quant.data.quote_coverage import quote_factor_coverage
+from ashare_quant.data.security_coverage import REFERENCES, security_coverage
 from ashare_quant.data.security_identity import SecurityIdentityResolver
 from ashare_quant.data.storage import ParquetDataStore
 from ashare_quant.features.storage import FeatureStore
@@ -165,6 +167,7 @@ class FreshnessService:
                 failures.append(f"required raw dataset has unresolved as-of gap: {name} {as_of}")
 
         coverage = {}
+        key_coverage = {}
         if len(paired_inputs) == 2:
             try:
                 coverage = quote_factor_coverage(
@@ -176,6 +179,23 @@ class FreshnessService:
                 )
             except DataValidationError as error:
                 failures.append(str(error))
+        peers = [name for name in policy.hard_datasets if name in REFERENCES]
+        if peers:
+            try:
+                for row in security_coverage(
+                    self.raw_store,
+                    SecurityIdentityResolver.from_path(
+                        self.settings.security_identity.mapping_path
+                    ),
+                    peers,
+                    as_of,
+                    as_of,
+                ):
+                    key_coverage[row.dataset] = asdict(row)
+                    if row.severity != "OK":
+                        warnings.append(row.alert())
+            except (DataValidationError, duckdb.Error, OSError, ValueError) as error:
+                warnings.append(f"SECURITY_COVERAGE UNVERIFIED date={as_of}: {error}")
         required_indices = self._required_index_codes(policy)
         index_frame = self.raw_store.read_dataset(get_dataset_spec("index_daily"), as_of, as_of)
         available_indices = set(index_frame.get("ts_code", pd.Series(dtype=str)).astype(str))
@@ -247,6 +267,7 @@ class FreshnessService:
                 "required_entities": {"index_daily": list(required_indices)},
                 "row_counts": row_counts,
                 "quote_factor_coverage": coverage,
+                "security_coverage": key_coverage,
                 "gap_details": gap_details,
                 "legitimate_empty_sessions": legitimate_empty,
                 "soft_dataset_lags": soft_lags,

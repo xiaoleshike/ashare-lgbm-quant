@@ -261,6 +261,109 @@ Single-dataset checks do not certify pairing. Gap repair by date may skip an
 incomplete cross-section: compare a fresh provider response against the exact
 missing keys before any authorized repair. Never assume a first-day factor is 1.
 
+### Security and session coverage
+
+For an offline cross-section audit, use the configured writer lock and an
+inclusive window of 1–31 **calendar** days. Repeat for disjoint bounded
+windows for longer histories. Require an unambiguous local exchange calendar
+including closed days and at least one open session in each window.
+
+```bash
+.venv/bin/ashare-quant --config config/default.yaml data coverage \
+  --start-date 20261221 --end-date 20261229 \
+  --dataset daily --dataset daily_basic --dataset adj_factor --dataset stk_limit \
+  --dataset stk_factor --dataset moneyflow --dataset cyq_perf --dataset cyq_chips \
+  --dataset margin_detail
+```
+
+The JSON includes expected, matched, missing and extra unique securities by
+day, the matched fraction and up to five missing codes. Effective aliases
+apply on the session, not today. Ambiguous pairs fail the audit. Multiple
+chip prices count once per security; this does not check bin completeness.
+The reference for `daily` is `daily_basic` and vice versa. Other price peers
+use `daily`. Paired omissions in both sources remain undetectable.
+`margin_detail` uses that session's `margin_secs`, not the quote population.
+Eligibility need not produce a balance. Investigate publication lag, market
+scope and eligibility before calling a difference a provider error. Extra
+keys alone are diagnostic, not a license to delete rows.
+
+- Exit 0: matched all reference keys. Exit 1: at least one WARNING (some
+  missing), CRITICAL (below 99% matched) or UNVERIFIED (no denominator).
+  Exit 2: invalid scope, unavailable lock/calendar or ambiguous input.
+  These are operational detection thresholds, not trading thresholds.
+- Routine validation checks valid selected peers on the requested cutoff
+  (roll back only through verified closed dates), or the latest stored
+  reference date without an explicit cutoff. Post-ingestion alerts go to
+  the quality JSONL; production raw freshness includes the applicable
+  hard-dataset metrics under `security_coverage`. Existing quote/factor
+  failures remain blocking. Coverage warnings alone neither repair nor
+  authorize use. Run the explicit audit for **each historical window**;
+  ordinary `gaps` and `--repair-gaps` still operate on dates/index keys
+  for dense series. Sparse-event query receipts are described below.
+
+### Event and snapshot completeness
+
+These five feeds use the existing HTTPS client with a bounded request per
+filter and page. Page size is the smaller of `data.tushare_page_size` and
+the following **client** limits. A cutoff is not a publication timestamp.
+
+| Feed | Exact filter | Client page limit |
+| --- | --- | ---: |
+| [pledge_stat](https://tushare.pro/document/2?doc_id=110) | reporting `end_date` | 1,000 |
+| [pledge_detail](https://tushare.pro/document/2?doc_id=111) | `ann_date` | 1,000 |
+| [repurchase](https://tushare.pro/document/2?doc_id=124) | `ann_date` | 2,000 (conservative, not a guaranteed server cap) |
+| [stk_holdertrade](https://tushare.pro/document/2?doc_id=175) | `ann_date` | 3,000 |
+| [opt_basic](https://tushare.pro/document/2?doc_id=158) | `exchange` | 1,000 (local guard) |
+
+A full page always requires another request. Require a schema-bearing
+short or empty terminal page. Reject wrong dates/exchanges, schema drift,
+overlapping raw rows across pages, short pages advertising more, missing
+promised data and oversized responses. Stop before offset >100,000 or
+page 129 per filter. These checks cannot prove provider-side ordering,
+no silent omission, or stable data during pagination.
+
+- **Four event feeds:** use `data init` with both date bounds. Each calendar
+  day, including holidays, is queried separately. Publication is atomic per
+  requested month, not across months. Retry the failed month with explicit
+  bounds. A cold `update` skips these feeds; a seeded update revisits up to
+  seven calendar days through the last observed/requested date, then fills
+  forward (31 days maximum including overlap). A stale seed requires explicit
+  initialization. A confirmed empty query advances this request watermark,
+  not the stored maximum event date. `data gaps` checks calendar-day receipts,
+  not securities or event counts. An empty receipt is not a zero event.
+  `--repair-gaps` does not initiate a historical sparse-feed backfill.
+- **Options:** `init` and an authorized snapshot refresh query SSE, SZSE,
+  CFFEX, DCE, CZCE, SHFE, INE and GFEX. Require all eight nonempty and
+  contract codes globally unique. A missing existing code or changed known
+  exchange blocks replacement. Dates do not request a historical as-of
+  snapshot. Inspect product and expiry cohorts independently.
+
+`paged_provider_observations_v1` stores canonical decoded `raw_row_json`,
+`observation_hash`, `source_version`, zero-based `source_ordinal`,
+`observed_at_utc`, `legacy_provenance` and `identity_status`. A version binds
+the dataset, scope, schema and row multiset (including within-page repeats).
+An identical replay retains the first receipt, independent of order and
+page size. A changed event-day response preserves both versions, including
+their common rows. **Do not sum versions or interpret raw rows as distinct
+economic events.** Multiple observations per former business key or missing
+key components are flagged `AMBIGUOUS`; none is selected as a winner.
+
+The Parquet footer (`pd.read_parquet(path).attrs` on **one physical file**)
+holds the version inventory, request parameters, page lengths, ordered
+row hashes, continuation flags and an inventory checksum. Staged files are
+read back before atomic replacement. `data validate` reconstructs these
+relationships, one monthly file or full option snapshot in memory at a time.
+This is a consistency check, not a signed capture of HTTP bytes.
+
+Legacy rows remain readable with unknown observation time and no page
+proof. `SOURCE_COMPLETENESS_UNVERIFIED` warns about legacy rows or an
+entirely empty history. Before migrating a legacy partition or replacing
+an option snapshot, retain the previous bytes under
+`<storage-root>/.observation-history/<dataset>/<sha256>.parquet`, outside
+active scans. Previous key-based overwrites cannot be undone by migration.
+Compare a separately authorized isolated re-fetch against old rows; do not
+assume either version is exhaustive.
+
 ### Operator workflow
 
 1. **Inspect before writing.** From the repository root, run
@@ -486,6 +589,8 @@ canonical opt-in.
 #### Resumable board segments
 
 `data board-backfill` is separate from revision-aware `init` and `update`.
+Its dated board and calendar requests use the bounded HTTPS adapter; an
+explicit `has_more` on a short page cannot certify completion.
 Use a dedicated isolated storage root, not the canonical root or one inside it.
 Redirected calendar partitions, board partitions and checkpoint paths are
 rejected before any request or segment write.
@@ -858,7 +963,8 @@ Even one session can require a request per code. Rows merge by
   default), `always`, or `ttl_days`. `update --dataset stock_basic --refresh-snapshots`
   forces replacement on a nonempty validated response; a request error or wholly
   empty refresh preserves the old file. This is not proof that every requested
-  subgroup was returned. `init` merges keys, not an equivalent snapshot replacement.
+  subgroup was returned. Ordinary `init` merges keys; `opt_basic` instead
+  requires the complete exchange refresh described above.
 
 To retry a bounded announcement interval after a `share_float` parameter error:
 
@@ -961,7 +1067,8 @@ to projected date batches, not a whole-history pandas frame. Directory labels
 are not data dates. Empty files, union-schema missing columns, nulls, snapshot
 freshness, and the public `read_dataset` API retain their existing behavior.
 
-Validation projects the columns needed by its checks into batches of at most
+Except for the five paged observation feeds above, validation projects
+the columns needed by its checks into batches of at most
 65,536 rows. Exact primary-key checks use a private disk-backed DuckDB database,
 with one worker, a 256 MB SQL memory limit, and a 16 GB spill limit. When the
 intrinsic date is part of the key, normalized date-prefix hashes distribute keys

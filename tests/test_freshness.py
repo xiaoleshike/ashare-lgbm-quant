@@ -50,6 +50,19 @@ def test_missing_benchmark_entity_fails(tmp_path: Path) -> None:
     assert any("benchmark index entities missing" in failure for failure in result.hard_failures)
 
 
+def test_raw_gate_alerts_on_same_count_different_security(tmp_path: Path) -> None:
+    service = freshness_fixture(tmp_path)
+    path = next(service.raw_store.dataset_dir(get_dataset_spec("daily_basic")).rglob("*.parquet"))
+    data = pd.read_parquet(path)
+    data.loc[data.trade_date.eq(AS_OF) & data.ts_code.eq("000001.SZ"), "ts_code"] = "000009.SZ"
+    data.to_parquet(path, index=False)
+    result = service.check_raw(AS_OF)
+    coverage = result.details["security_coverage"]["daily_basic"]
+    assert coverage["missing"] == coverage["extra"] == 1
+    assert coverage["coverage"] == 0.8
+    assert any("SECURITY_COVERAGE CRITICAL dataset=daily_basic" in w for w in result.warnings)
+
+
 def test_raw_gate_rejects_missing_factor_even_with_surplus_rows(tmp_path: Path) -> None:
     service = freshness_fixture(tmp_path)
     raw = service.raw_store

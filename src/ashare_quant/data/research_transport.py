@@ -63,7 +63,7 @@ def _rejection(code: int, message: object) -> TushareRequestError:
     return TushareRequestError("research request rejected")
 
 
-def _frame(payload: object) -> pd.DataFrame:
+def _frame(payload: object, *, preserve_scalars: bool = False) -> pd.DataFrame:
     if (
         not isinstance(payload, dict)
         or type(payload.get("code")) is not int
@@ -91,7 +91,8 @@ def _frame(payload: object) -> pd.DataFrame:
     ):
         raise TushareRequestError("invalid research table")
 
-    frame = pd.DataFrame(rows, columns=fields)
+    # A nullable integer column must not pass through float64 before capture.
+    frame = pd.DataFrame(rows, columns=fields, dtype=object if preserve_scalars else None)
     for source in (payload, data):
         if "has_more" in source:
             more = source["has_more"]
@@ -139,7 +140,9 @@ def _read(response: requests.Response) -> object:
     return json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object)
 
 
-def _post(body: dict[str, str | dict[str, str | int]]) -> pd.DataFrame:
+def _post(
+    body: dict[str, str | dict[str, str | int]], *, preserve_scalars: bool = False
+) -> pd.DataFrame:
     try:
         with requests.Session() as session:
             session.trust_env = False
@@ -153,13 +156,84 @@ def _post(body: dict[str, str | dict[str, str | int]]) -> pd.DataFrame:
                 timeout=(5, 30),
                 stream=True,
             ) as response:
-                return _frame(_read(response))
+                return _frame(_read(response), preserve_scalars=preserve_scalars)
     except TushareRequestError:
         raise
     except Exception:
         # Requests exceptions can carry the prepared request, including its JSON body.
         failure = TushareRequestError("research transport or decoding failure")
     raise failure
+
+
+class ObservationTransport:
+    """Preserve has_more for the paginated disclosures and option universe."""
+
+    def __init__(self, token: str) -> None:
+        self._token = SecretStr(token)
+
+    def __getattr__(self, name: str) -> Callable[..., pd.DataFrame]:
+        from ashare_quant.data.datasets import DATASET_SPECS
+        from ashare_quant.data.paged_observations import check_request
+
+        spec = DATASET_SPECS.get(name)
+        if spec is None or spec.fetch_mode not in {"paged_events", "paged_options"}:
+            raise AttributeError("unsupported observation endpoint")
+
+        def query(**params: str | int) -> pd.DataFrame:
+            check_request(spec, params)
+            return _post(
+                {
+                    "api_name": name,
+                    "params": params,
+                    "fields": "",
+                    "token": self._token.get_secret_value(),
+                },
+                preserve_scalars=True,
+            )
+
+        return query
+
+
+class BoardBackfillTransport:
+    """Only the bounded board CLI and its calendar use this HTTPS adapter."""
+
+    def __init__(self, token: str) -> None:
+        self._token = SecretStr(token)
+
+    def __getattr__(self, name: str) -> Callable[..., pd.DataFrame]:
+        from ashare_quant.data.datasets import DATASET_SPECS
+
+        spec = DATASET_SPECS.get(name)
+        if spec is None or (name != "trade_cal" and spec.fetch_mode != "board_day"):
+            raise AttributeError("unsupported board endpoint")
+
+        def query(**params: str | int) -> pd.DataFrame:
+            fields = params.pop("fields", "")
+            if fields != ",".join(spec.fields):
+                raise TushareRequestError("invalid board fields")
+            if name == "trade_cal":
+                days = research_feeds.checked_days(
+                    str(params["start_date"]), str(params["end_date"])
+                )
+                if len(days) > 7:
+                    raise DataValidationError("oversized board calendar request")
+            else:
+                day = str(params["trade_date"])
+                research_feeds.checked_days(day, day)
+                if not 0 < int(params["limit"]) <= (spec.response_row_limit or 6000) or not (
+                    0 <= int(params["offset"]) <= 100_000
+                ):
+                    raise DataValidationError("invalid board page")
+            return _post(
+                {
+                    "api_name": name,
+                    "params": params,
+                    "fields": fields,
+                    "token": self._token.get_secret_value(),
+                }
+            )
+
+        return query
 
 
 class ResearchTransport:

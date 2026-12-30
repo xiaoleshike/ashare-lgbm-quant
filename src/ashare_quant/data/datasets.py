@@ -38,6 +38,8 @@ FetchMode = Literal[
     "exchange_trade_date",
     "ths_members_snapshot",
     "board_day",
+    "paged_events",
+    "paged_options",
     "research_observations",
 ]
 Partitioning = Literal["snapshot", "trade_month", "date_month"]
@@ -299,6 +301,8 @@ DATASET_SPECS: dict[str, DatasetSpec] = {
         primary_key=("ts_code",),
         required_columns=("ts_code", "name"),
         partitioning="snapshot",
+        fetch_mode="paged_options",
+        response_row_limit=1000,
     ),
     "income": DatasetSpec(
         name="income",
@@ -413,7 +417,9 @@ DATASET_SPECS: dict[str, DatasetSpec] = {
         primary_key=("ts_code", "end_date"),
         required_columns=("ts_code", "end_date"),
         partitioning="date_month",
-        fetch_mode="date_range",
+        fetch_mode="paged_events",
+        response_row_limit=1000,
+        requires_bounded_init=True,
         date_column="end_date",
     ),
     "pledge_detail": DatasetSpec(
@@ -423,7 +429,9 @@ DATASET_SPECS: dict[str, DatasetSpec] = {
         primary_key=("ts_code", "ann_date", "holder_name"),
         required_columns=("ts_code", "ann_date"),
         partitioning="date_month",
-        fetch_mode="date_range",
+        fetch_mode="paged_events",
+        response_row_limit=1000,
+        requires_bounded_init=True,
         date_column="ann_date",
     ),
     "share_float": DatasetSpec(
@@ -444,7 +452,9 @@ DATASET_SPECS: dict[str, DatasetSpec] = {
         primary_key=("ts_code", "ann_date"),
         required_columns=("ts_code", "ann_date"),
         partitioning="date_month",
-        fetch_mode="date_range",
+        fetch_mode="paged_events",
+        response_row_limit=2000,
+        requires_bounded_init=True,
         date_column="ann_date",
     ),
     "stk_holdertrade": DatasetSpec(
@@ -454,7 +464,9 @@ DATASET_SPECS: dict[str, DatasetSpec] = {
         primary_key=("ts_code", "ann_date", "holder_name", "in_de"),
         required_columns=("ts_code", "ann_date"),
         partitioning="date_month",
-        fetch_mode="date_range",
+        fetch_mode="paged_events",
+        response_row_limit=3000,
+        requires_bounded_init=True,
         date_column="ann_date",
     ),
     "top_list": DatasetSpec(

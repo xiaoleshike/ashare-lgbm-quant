@@ -205,7 +205,9 @@ class ProductionDailyStageExecutor:
             repair_gaps="--repair-gaps" in arguments,
         )
         validation = DataValidator(
-            self.raw_store, mapping_path=self.settings.security_identity.mapping_path
+            self.raw_store,
+            mapping_path=self.settings.security_identity.mapping_path,
+            cutoff=end_date,
         ).validate_all(DEFAULT_DATASETS)
         append_validation_results(self.settings.paths.data_quality_logs, validation)
         errors = [error for result in validation if not result.ok for error in result.errors]

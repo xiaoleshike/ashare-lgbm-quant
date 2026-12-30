@@ -5,14 +5,17 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal
+from zoneinfo import ZoneInfo
 
 import duckdb
 import pandas as pd
 
+from ashare_quant.data import paged_observations as paged
 from ashare_quant.data.board_feeds import validate_ths_day
 from ashare_quant.data.bounded_scan import (
     ParquetScan,
@@ -25,6 +28,8 @@ from ashare_quant.data.datasets import DATASET_SPECS, DatasetSpec, get_dataset_s
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.quote_coverage import validate_quote_history
 from ashare_quant.data.research_feeds import verify_observations
+from ashare_quant.data.security_coverage import REFERENCES, last_open_session, security_coverage
+from ashare_quant.data.security_identity import SecurityIdentityResolver
 from ashare_quant.data.storage import ParquetDataStore
 
 if TYPE_CHECKING:
@@ -74,9 +79,16 @@ class _Quality:
 class DataValidator:
     """Run exact global checks with projected batches and private disk-backed SQL."""
 
-    def __init__(self, store: ParquetDataStore, *, mapping_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        store: ParquetDataStore,
+        *,
+        mapping_path: Path | None = None,
+        cutoff: str | None = None,
+    ) -> None:
         self._store = store
         self._mapping_path = mapping_path
+        self._cutoff = cutoff
 
     def _scan(self, spec: DatasetSpec) -> ParquetScan:
         quality_columns = {
@@ -117,6 +129,8 @@ class DataValidator:
             )
 
     def _validate_dataset(self, spec: DatasetSpec) -> ValidationResult:
+        if spec.fetch_mode in {"paged_events", "paged_options"}:
+            return self._paged(spec)
         scan = self._scan(spec)
         if not scan.files:
             return self._absent(spec, empty=False)
@@ -239,6 +253,30 @@ class DataValidator:
                 tuple(errors),
                 tuple(warnings),
             )
+
+    def _paged(self, spec: DatasetSpec) -> ValidationResult:
+        paths = self._store._dataset_files_for_range(spec, None, None)
+        if not paths:
+            return self._absent(spec, empty=False)
+        legacy = ambiguous = empty = rows = 0
+        for path in paths:
+            frame = paged.read_partition(spec, path)
+            rows += len(frame)
+            legacy += int(frame.legacy_provenance.sum())
+            ambiguous += int(frame.identity_status.eq("AMBIGUOUS").sum())
+            empty += sum(not r["rows"] for r in frame.attrs[paged.CONTRACT].values())
+        warnings = []
+        if legacy or not rows:
+            warnings.append(
+                f"SOURCE_COMPLETENESS_UNVERIFIED {spec.name} legacy_rows={legacy} "
+                f"empty_versions={empty}"
+            )
+        if ambiguous:
+            warnings.append(
+                f"{spec.name}: AMBIGUOUS business keys affect {ambiguous} observations; "
+                "not distinct events"
+            )
+        return ValidationResult(spec.name, True, "valid", warnings=tuple(warnings))
 
     def _concept_warnings(self, counts: Counter[str]) -> list[str]:
         """Latest-only THS snapshots may have different observation times."""
@@ -484,8 +522,9 @@ class DataValidator:
             return ["trade_cal is unavailable; cannot check trading-day coverage"]
         connection.execute(
             "CREATE TABLE missing_days AS SELECT DISTINCT day FROM calendar c "
-            "WHERE is_open AND day >= (SELECT min(day) FROM days) "
-            "AND NOT EXISTS (SELECT 1 FROM days d WHERE d.day = c.day)"
+            "WHERE is_open AND day >= (SELECT min(day) FROM days) AND day <= ? "
+            "AND NOT EXISTS (SELECT 1 FROM days d WHERE d.day = c.day)",
+            [self._cutoff or datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")],
         )
         count = _count(connection, "SELECT count(*) FROM missing_days")
         if not count:
@@ -540,7 +579,39 @@ class DataValidator:
                     else r
                     for r in results
                 ]
-        return results
+        return self._coverage_alerts(results)
+
+    def _coverage_alerts(self, results: list[ValidationResult]) -> list[ValidationResult]:
+        """Use the latest reference session for routine checks; range audits are explicit."""
+        from ashare_quant.config.settings import SecurityIdentitySettings
+
+        targets = [r for r in results if r.dataset in REFERENCES and r.status == "valid"]
+        if not targets:
+            return results
+        alerts: dict[str, str] = {}
+        for ref in dict.fromkeys(REFERENCES[r.dataset] for r in targets):
+            names = [r.dataset for r in targets if REFERENCES[r.dataset] == ref]
+            try:
+                day = (
+                    last_open_session(self._store, self._cutoff)
+                    if self._cutoff
+                    else self._store.max_date(get_dataset_spec(ref))
+                )
+                if not day:
+                    raise DataValidationError(f"no {ref} reference date")
+                resolver = SecurityIdentityResolver.from_path(
+                    self._mapping_path or SecurityIdentitySettings().mapping_path
+                )
+                for row in security_coverage(self._store, resolver, names, day, day):
+                    if row.severity != "OK":
+                        alerts[row.dataset] = row.alert()
+            except (DataValidationError, duckdb.Error, OSError, ValueError) as error:
+                for name in names:
+                    alerts[name] = f"SECURITY_COVERAGE UNVERIFIED dataset={name}: {error}"
+        return [
+            replace(r, warnings=(*r.warnings, alerts[r.dataset])) if r.dataset in alerts else r
+            for r in results
+        ]
 
 
 def _count(connection: duckdb.DuckDBPyConnection, query: str) -> int:

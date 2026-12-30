@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -11,6 +13,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from ashare_quant.data import paged_observations as paged
 from ashare_quant.data import research_feeds
 from ashare_quant.data.bounded_scan import ParquetScan
 from ashare_quant.data.datasets import DATASET_SPECS, DatasetSpec
@@ -56,6 +59,16 @@ class ParquetDataStore:
 
         if frame.empty:
             return 0
+        if spec.fetch_mode == "paged_options":
+            raise DataValidationError("opt_basic requires a complete paginated snapshot")
+        if spec.fetch_mode == "paged_events":
+            # Direct imports are legacy, never evidence of a successful page chain.
+            if paged.CONTRACT in frame.attrs or set(paged.META).intersection(frame):
+                raise DataValidationError(f"{spec.name}: use complete observation batches")
+            self._validate_frame(spec, frame)
+            for path, part in self._iter_partitions(spec, frame):
+                self._write_observations(spec, path, [part])
+            return len(frame)
         if spec.name in research_feeds.QUALITY_FEEDS and "source_quarantined_rows" in frame:
             raise DataValidationError(
                 f"{spec.name}: cannot store a read projection as raw evidence"
@@ -93,12 +106,79 @@ class ParquetDataStore:
             raise DataValidationError(f"{spec.name} snapshot refresh returned no rows")
         self._validate_frame(spec, frame)
         path = self.dataset_dir(spec) / "snapshot=latest" / "data.parquet"
+        if spec.fetch_mode == "paged_options":
+            inventory = paged.verify(spec, frame)
+            if any(entry["legacy"] for entry in inventory.values()):
+                raise DataValidationError("opt_basic requires verified pages")
+            return self._write_observations(spec, path, [frame])
         normalized = self._normalize_types(spec, frame.copy())
         merged = normalized.drop_duplicates(subset=list(spec.primary_key), keep="last")
         sort_columns = [column for column in (*spec.primary_key, spec.date_column or "") if column]
         merged = merged.sort_values(sort_columns).reset_index(drop=True)
         self._atomic_write(path, merged)
         return len(merged)
+
+    def write_event_month(self, spec: DatasetSpec, month: str, frames: list[DataFrame]) -> int:
+        """Publish all days, including verified empty responses, in one monthly file."""
+        if spec.fetch_mode != "paged_events" or not frames:
+            raise DataValidationError("invalid sparse publication")
+        for frame in frames:
+            if not frame.attrs.get(paged.CONTRACT) or any(
+                r["legacy"] or r["day"][:6] != month for r in frame.attrs[paged.CONTRACT].values()
+            ):
+                raise DataValidationError(f"{spec.name}: invalid observation month")
+        path = self.dataset_dir(spec) / f"year={month[:4]}" / f"month={month[4:]}" / "data.parquet"
+        return self._write_observations(spec, path, frames)
+
+    def _write_observations(self, spec: DatasetSpec, path: Path, frames: list[DataFrame]) -> int:
+        previous = paged.read_partition(spec, path) if path.exists() else None
+        archive = False
+        if previous is not None:
+            if spec.fetch_mode == "paged_options":
+                if not previous.ts_code.isin(frames[0].ts_code).all():
+                    raise DataValidationError("opt_basic refresh omits prior contracts")
+                if "exchange" in previous:
+                    exchanges = frames[0].set_index("ts_code").exchange
+                    known = previous.dropna(subset=["exchange"])
+                    if not known.exchange.eq(known.ts_code.map(exchanges)).all():
+                        raise DataValidationError("opt_basic contract exchange changed")
+                archive = True
+            else:
+                archive = not previous.empty and bool(previous.legacy_provenance.all())
+            if all(
+                set(f.attrs.get(paged.CONTRACT, {})) <= previous.attrs[paged.CONTRACT].keys()
+                and paged.CONTRACT in f.attrs
+                for f in frames
+            ):
+                for f in frames:
+                    paged.verify(spec, f)
+                return 0
+        if spec.fetch_mode == "paged_options":
+            merged = frames[0]
+            written = len(merged)
+        else:
+            merged = paged.merge(spec, ([previous] if previous is not None else []) + frames)
+            written = len(merged) - (len(previous) if previous is not None else 0)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            stage = Path(tmp) / "observations.tmp"
+            merged.to_parquet(stage, index=False)
+            verified = paged.read_partition(spec, stage, partition=path)
+            if verified.attrs[paged.CONTRACT] != merged.attrs[paged.CONTRACT]:
+                raise DataValidationError(f"{spec.name}: page metadata did not survive storage")
+            if archive:
+                # Retain the exact old inode before the atomic replacement, outside live scans.
+                with path.open("rb") as source:
+                    digest = hashlib.file_digest(source, "sha256").hexdigest()
+                history = self.root / ".observation-history" / spec.name / f"{digest}.parquet"
+                history.parent.mkdir(parents=True, exist_ok=True)
+                if not history.exists():
+                    os.link(path, history)
+                with history.open("rb") as old:
+                    if hashlib.file_digest(old, "sha256").hexdigest() != digest:
+                        raise DataValidationError(f"{spec.name}: invalid archived bytes")
+            stage.replace(path)
+        return written
 
     def read_dataset(
         self,
@@ -113,7 +193,10 @@ class ParquetDataStore:
         files = self._dataset_files_for_range(spec, start_date, end_date)
         if not files:
             return pd.DataFrame(columns=list(spec.required_columns))
-        frames = [pd.read_parquet(file) for file in files]
+        if spec.fetch_mode in {"paged_events", "paged_options"}:
+            frames = [paged.read_partition(spec, file) for file in files]
+        else:
+            frames = [pd.read_parquet(file) for file in files]
         if spec.name == "share_float":
             frames = [prepare_observations(frame) for frame in frames]
         frame = pd.concat(frames, ignore_index=True)
@@ -212,7 +295,7 @@ class ParquetDataStore:
     def status(self, spec: DatasetSpec) -> DatasetStatus:
         """Report physical raw inventory, not necessarily usable date coverage."""
 
-        files = sorted(self.dataset_dir(spec).glob("**/*.parquet"))
+        files = self._dataset_files_for_range(spec, None, None)
         if not files:
             return DatasetStatus(name=spec.name, exists=False, rows=0, partitions=0)
         columns = None if spec.name == "share_float" else [spec.date_column or ""]
@@ -330,12 +413,39 @@ class ParquetDataStore:
             partitions.append((path, partition_frame.copy()))
         return partitions
 
+    def observation_partitions(self, spec: DatasetSpec) -> dict[str, Path]:
+        """Only one canonical file may represent each month or option snapshot."""
+        root = self.dataset_dir(spec)
+        files: dict[str, Path] = {}
+        for path in root.rglob("*.parquet"):
+            relative = path.relative_to(root)
+            if spec.fetch_mode == "paged_events" and len(relative.parts) == 3:
+                key = paged.partition_month(spec, relative)
+            elif spec.fetch_mode == "paged_options" and relative == Path(
+                "snapshot=latest/data.parquet"
+            ):
+                key = "snapshot"
+            else:
+                raise DataValidationError(f"{spec.name}: unexpected observation file {relative}")
+            files[key] = path
+        return files
+
     def _dataset_files_for_range(
         self,
         spec: DatasetSpec,
         start_date: str | None,
         end_date: str | None,
     ) -> list[Path]:
+        if spec.fetch_mode in {"paged_events", "paged_options"}:
+            return sorted(
+                path
+                for key, path in self.observation_partitions(spec).items()
+                if key == "snapshot"
+                or (
+                    (not start_date or key >= start_date[:6])
+                    and (not end_date or key <= end_date[:6])
+                )
+            )
         if spec.partitioning == "snapshot" or spec.date_column is None:
             return sorted(self.dataset_dir(spec).glob("**/*.parquet"))
         if start_date is None and end_date is None:

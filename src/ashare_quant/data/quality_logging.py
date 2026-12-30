@@ -48,7 +48,9 @@ def append_validation_results(log_root: Path, results: Sequence[ValidationResult
                 {
                     "event": "post_ingestion_validation_warning",
                     "dataset": result.dataset,
-                    "severity": "warning",
+                    "severity": "critical"
+                    if warning.startswith("SECURITY_COVERAGE CRITICAL ")
+                    else "warning",
                     "message": warning,
                 },
             )
