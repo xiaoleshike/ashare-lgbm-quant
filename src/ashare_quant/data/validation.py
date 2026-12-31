@@ -24,7 +24,7 @@ from ashare_quant.data.bounded_scan import (
     primary_keys,
     validation_database,
 )
-from ashare_quant.data.datasets import DATASET_SPECS, DatasetSpec, get_dataset_spec
+from ashare_quant.data.datasets import ALL_DATASETS, DatasetSpec, get_dataset_spec
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.quote_coverage import validate_quote_history
 from ashare_quant.data.research_feeds import verify_observations
@@ -44,6 +44,7 @@ ValidationStatus = Literal[
     "empty",
     "skipped_optional",
     "refresh_failed",
+    "pending_publication",
 ]
 
 
@@ -545,12 +546,9 @@ class DataValidator:
     ) -> list[ValidationResult]:
         """Validate stored bytes and, when requested, this invocation's refreshes."""
 
-        specs = (
-            [get_dataset_spec(name) for name in dataset_names]
-            if dataset_names
-            else DATASET_SPECS.values()
-        )
+        specs = [get_dataset_spec(name) for name in dataset_names or ALL_DATASETS]
         failed = {item.dataset: item.message for item in downloads or () if item.refresh_failed}
+        pending = {item.dataset: item for item in downloads or () if item.pending_dates}
         results = []
         for spec in specs:
             result = self.validate_dataset(spec)
@@ -569,8 +567,11 @@ class DataValidator:
             from ashare_quant.config.settings import SecurityIdentitySettings
 
             try:
+                deferred = pending.get("adj_factor")
                 validate_quote_history(
-                    self._store, self._mapping_path or SecurityIdentitySettings().mapping_path
+                    self._store,
+                    self._mapping_path or SecurityIdentitySettings().mapping_path,
+                    unpublished=deferred.pending_dates if deferred else (),
                 )
             except (DataValidationError, duckdb.Error, OSError, ValueError) as error:
                 results = [
@@ -579,9 +580,20 @@ class DataValidator:
                     else r
                     for r in results
                 ]
-        return self._coverage_alerts(results)
+        # Standalone validation and production readiness never receive this
+        # collection-only deferral. Keep gap and security alerts visible.
+        return [
+            replace(
+                r, status="pending_publication", warnings=(*r.warnings, pending[r.dataset].message)
+            )
+            if r.dataset in pending and r.status == "valid"
+            else r
+            for r in self._coverage_alerts(results, pending)
+        ]
 
-    def _coverage_alerts(self, results: list[ValidationResult]) -> list[ValidationResult]:
+    def _coverage_alerts(
+        self, results: list[ValidationResult], pending: dict[str, DownloadResult]
+    ) -> list[ValidationResult]:
         """Use the latest reference session for routine checks; range audits are explicit."""
         from ashare_quant.config.settings import SecurityIdentitySettings
 
@@ -589,8 +601,17 @@ class DataValidator:
         if not targets:
             return results
         alerts: dict[str, str] = {}
-        for ref in dict.fromkeys(REFERENCES[r.dataset] for r in targets):
-            names = [r.dataset for r in targets if REFERENCES[r.dataset] == ref]
+        groups: dict[tuple[str, str | None], list[str]] = {}
+        for target in targets:
+            name = target.dataset
+            ref = REFERENCES[name]
+            bounds = [pending[k].provider_latest for k in (name, ref) if k in pending]
+            if None in bounds:
+                alerts[name] = f"SECURITY_COVERAGE UNVERIFIED dataset={name}: pending publication"
+                continue
+            bound = min((d for d in bounds if d), default=None)
+            groups.setdefault((ref, bound), []).append(name)
+        for (ref, bound), names in groups.items():
             try:
                 day = (
                     last_open_session(self._store, self._cutoff)
@@ -599,12 +620,19 @@ class DataValidator:
                 )
                 if not day:
                     raise DataValidationError(f"no {ref} reference date")
+                if bound and bound < day:
+                    day = bound
                 resolver = SecurityIdentityResolver.from_path(
                     self._mapping_path or SecurityIdentitySettings().mapping_path
                 )
                 for row in security_coverage(self._store, resolver, names, day, day):
                     if row.severity != "OK":
                         alerts[row.dataset] = row.alert()
+                    elif bound:
+                        alerts[row.dataset] = (
+                            f"SECURITY_COVERAGE PENDING dataset={row.dataset} "
+                            f"reference={ref} checked_through={day}"
+                        )
             except (DataValidationError, duckdb.Error, OSError, ValueError) as error:
                 for name in names:
                     alerts[name] = f"SECURITY_COVERAGE UNVERIFIED dataset={name}: {error}"

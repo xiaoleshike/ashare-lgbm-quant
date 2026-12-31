@@ -466,6 +466,8 @@ class FullDataUpdateScheduler:
                                 "rows_written": item.rows_written,
                                 "skipped": item.skipped,
                                 "refresh_failed": item.refresh_failed,
+                                "provider_latest": item.provider_latest,
+                                "pending_dates": item.pending_dates,
                                 "message": item.message,
                             }
                             for item in downloads

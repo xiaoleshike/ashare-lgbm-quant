@@ -68,11 +68,17 @@ def quote_factor_coverage(
     return {"matched": len(paired), "unquoted_factors": len(values) - len(paired)}
 
 
-def validate_quote_history(store: ParquetDataStore, mapping_path: Path) -> None:
+def validate_quote_history(
+    store: ParquetDataStore, mapping_path: Path, *, unpublished: tuple[str, ...] = ()
+) -> None:
     """Compare the two trade-month stores without loading market history into memory."""
     resolver = SecurityIdentityResolver.from_path(mapping_path)
     daily = store.dataset_dir(get_dataset_spec("daily"))
     factors = store.dataset_dir(get_dataset_spec("adj_factor"))
+    # A pending update may exclude only entire sessions beyond the last
+    # stored factor. One factor on the day re-enables the full pairing gate.
+    if unpublished and (store.max_date(get_dataset_spec("adj_factor")) or "") >= min(unpublished):
+        raise DataValidationError("pending publication overlaps stored factors")
     with validation_database() as db:
         db.register(
             "aliases", pd.DataFrame({"ts_code": sorted(resolver.source_codes)}, dtype="string")
@@ -82,12 +88,17 @@ def validate_quote_history(store: ParquetDataStore, mapping_path: Path) -> None:
             paths = sorted(str(p) for p in (factors / month).glob("*.parquet"))
             if paths and not db.execute(_NEEDS_RESOLUTION, [quotes, paths]).fetchone():
                 continue
+            quoted = db.read_parquet(quotes, hive_partitioning=False, union_by_name=True).df()
+            if unpublished:
+                quoted = quoted.loc[~quoted.trade_date.astype(str).isin(unpublished)]
+                if quoted.empty:
+                    continue
             if not paths:
                 raise DataValidationError(
                     f"QUOTED_FACTOR_COVERAGE: missing adj_factor partition {month}"
                 )
             quote_factor_coverage(
-                db.read_parquet(quotes, hive_partitioning=False, union_by_name=True).df(),
+                quoted,
                 db.read_parquet(paths, hive_partitioning=False, union_by_name=True).df(),
                 resolver,
             )

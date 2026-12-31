@@ -251,12 +251,41 @@ Interpret [configured raw readiness](../config/default.yaml) as follows:
 | `namechange` | Event gate checks file existence only, not last announcement, completeness or current ST state. |
 | Other optional series | No implicit raw readiness gate. Compare against the endpoint's publication cadence, exchange scope, inception and revision policy; monthly releases and sparse events need not have daily rows. Missing/empty optional datasets can validate as `skipped_optional`. |
 
+**Update receipts are not readiness.** For incremental updates of seeded
+dated tables, `provider_latest` is the largest date actually returned in this
+request window (a period for monthly series, announcement date for filings).
+It is not a global server watermark, first release time, or proof that every
+security was returned. A skip or no observations gives no new server date.
+For a dense single-session API with no overlap and an entirely empty tail,
+one read-only check of the prior stored session can establish a dated anchor;
+it does not rewrite history. Sparse event query receipts, snapshots, legitimate
+empty event days and research request dates retain their own semantics.
+
+- `pending_publication` / `PENDING_PUBLICATION`: trailing sessions after
+  both the previous local watermark and the latest observed data remain
+  unconfirmed. This is a retryable collection state, **not** a diagnosis of
+  provider latency. A successful update can have pending datasets. No empty
+  daily partition or completion marker is manufactured. Repeat the same
+  update; inspect the logged dates and any missing exchanges. Persisting
+  delays require investigation, not automatic acceptance.
+- The full-update run records per-dataset observations and pending dates.
+  Automatic update coverage comparisons use the latest comparable session
+  for a pending pair (or UNVERIFIED). Explicit `data coverage`, `data gaps`,
+  `data validate` and production checks still inspect the requested dates.
+  Repair requests for trade-date and index series cover history before the
+  incremental window, not the same tail twice.
+- A missing new session followed by later observations in a dense update
+  is an internal gap, not a publication delay. Invalid identities, request
+  failures and historical conflicts are not excused. Collection can defer
+  quote/factor pairing only for wholly absent trailing factor sessions; one
+  factor row for a date requires checking all that date's quote keys.
+
 Joint validation (`data validate --dataset daily --dataset adj_factor` and
 post-ingestion validation when both datasets are selected) also checks stored
 trade months, stopping at the first failing partition. Use the configured,
 effective-dated security aliases; conflicts remain errors. A factor without
 a quote is allowed and does not establish tradability. A quote without a
-usable factor blocks the batch, even if totals and maximum dates look normal.
+usable factor blocks production, even if totals and maximum dates look normal.
 Single-dataset checks do not certify pairing. Gap repair by date may skip an
 incomplete cross-section: compare a fresh provider response against the exact
 missing keys before any authorized repair. Never assume a first-day factor is 1.
@@ -878,6 +907,11 @@ overlap, by session and exchange. None of these three fetch modes has generic
 gap repair. An all-empty membership day is not a published empty list. If a
 nonempty membership replay omits prior keys for that date, the merge rejects it:
 investigate removal versus incomplete coverage rather than deleting missing members.
+On a seeded membership update, a new trailing date with a verified empty
+exchange is pending; the other exchanges for it are not stored. A columnless
+SDK response is not evidence of nonpublication. A partial replay at or before
+the watermark, a hole followed by a complete day, or partial initialization
+still fails. Do not classify an incomplete exchange as zero eligible securities.
 
 For an explicitly authorized pilot, select one completed session in a completed
 month (example below). Use a fresh research Parquet root. The membership request

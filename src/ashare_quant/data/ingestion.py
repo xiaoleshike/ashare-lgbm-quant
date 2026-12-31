@@ -49,6 +49,42 @@ class DownloadResult:
     skipped: bool = False
     message: str = ""
     refresh_failed: bool = False
+    provider_latest: str | None = None
+    pending_dates: tuple[str, ...] = ()
+
+
+@dataclass
+class _PublicationWindow:
+    """Observations in this request window, not a promise of provider completeness."""
+
+    prior: str
+    observed: set[str] = field(default_factory=set)
+    missing_exchanges: dict[str, list[str]] = field(default_factory=dict)
+
+    def observe(self, spec: DatasetSpec, frame: DataFrame) -> None:
+        if not frame.empty and spec.date_column:
+            self.observed.update(frame[spec.date_column].dropna().astype(str).unique())
+
+    def result(self, name: str, rows: int, targets: tuple[str, ...]) -> DownloadResult:
+        latest = max(self.observed, default=None)
+        watermark = max(self.prior, latest or "")
+        pending = tuple(d for d in targets if d > watermark)
+        holes = [d for d in targets if self.prior < d <= watermark and d not in self.observed]
+        message = f"provider_latest={latest or 'UNVERIFIED'} prior_local={self.prior}"
+        if pending:
+            message += f" PENDING_PUBLICATION={pending[0]}..{pending[-1]} ({len(pending)})"
+        if self.missing_exchanges:
+            message += f" missing_exchanges={self.missing_exchanges}"
+        if holes:
+            message += f" INTERNAL_GAP={holes[:5]} ({len(holes)})"
+        return DownloadResult(
+            name,
+            rows,
+            message=message,
+            provider_latest=latest,
+            pending_dates=pending,
+            refresh_failed=bool(holes),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,7 +249,7 @@ class DataIngestionService:
                 else:
                     results.append(self._download_dataset(spec, end, end))
                 continue
-            if repair_gaps:
+            if repair_gaps and spec.fetch_mode not in {"trade_date", "index_codes"}:
                 results.extend(
                     self.repair_gaps((name,), self._settings.data.default_start_date, end)
                 )
@@ -235,12 +271,27 @@ class DataIngestionService:
 
             max_date = seeds[name].max_date if name in seeds else self._store.max_date(spec)
             start = self._incremental_start_date(spec, max_date, end)
+            if repair_gaps and spec.fetch_mode in {"trade_date", "index_codes"}:
+                # The incremental query owns its entire tail. Do not first "repair"
+                # an unpublished day or advance the watermark behind its back.
+                before = (datetime.strptime(start, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
+                if max_date and before >= self._settings.data.default_start_date:
+                    results.extend(
+                        self.repair_gaps(
+                            (name,), self._settings.data.default_start_date, min(end, before)
+                        )
+                    )
             if start > end:
                 results.append(
                     DownloadResult(spec.name, skipped=True, message="already up to date")
                 )
                 continue
-            results.append(self._download_dataset(spec, start, end))
+            if max_date and spec.date_column:
+                results.append(
+                    self._download_dataset(spec, start, end, _PublicationWindow(max_date))
+                )
+            else:
+                results.append(self._download_dataset(spec, start, end))
         return results
 
     def _update_board(
@@ -264,7 +315,9 @@ class DataIngestionService:
         results = []
         if repair and index:
             results.extend(self.repair_gaps((spec.name,), seed.min_date, prior[index - 1]))
-        results.append(self._download_dataset(spec, prior[index], end))
+        results.append(
+            self._download_dataset(spec, prior[index], end, _PublicationWindow(seed.max_date))
+        )
         return results
 
     def scan_gaps(
@@ -301,7 +354,7 @@ class DataIngestionService:
                 results.append(DownloadResult(spec.name, skipped=True, message="no gaps detected"))
                 continue
             rows_written = self._repair_dataset_gaps(spec, report)
-            message = f"repaired gaps={len(report.missing_dates)}"
+            message = f"attempted gaps={len(report.missing_dates)}"
             if spec.fetch_mode == "board_day":
                 remaining = self._scan_dataset_gaps(spec, report.start_date, end).missing_dates
                 repaired = len(report.missing_dates) - len(remaining)
@@ -376,6 +429,7 @@ class DataIngestionService:
         if name == "bak_basic" and set(days).difference(calendar):
             raise DataValidationError(f"{name}: incomplete trade_cal for {start}..{end}")
         audit = research_feeds.ObservationAudit()
+        latest = None
         try:
             for day in days:
                 frame = research_feeds.fetch_observations(
@@ -387,6 +441,8 @@ class DataIngestionService:
                     calendar=calendar,
                 )
                 empty += int(frame.empty)
+                if not frame.empty:
+                    latest = max(day, latest or "")
                 written += self._store.write(spec, frame)
                 if not frame.empty and name in research_feeds.QUALITY_FEEDS:
                     audit.record(frame, frame.source_quality)
@@ -397,6 +453,7 @@ class DataIngestionService:
             written,
             skipped=not written,
             message=f"empty_queries={empty}; raw observations only"
+            + f"; latest_nonempty_request={latest or 'UNVERIFIED'}"
             + (f"; {audit.summary()}" if audit.days else ""),
         )
 
@@ -440,6 +497,7 @@ class DataIngestionService:
             self._observation_client = self._make_client(self._api_factory or ObservationTransport)
         size = self._settings.data.tushare_page_size
         written = queries = empty = 0
+        latest = None
         try:
             if spec.fetch_mode == "paged_options":
                 batch = paged.fetch(self._observation_client, spec, size)
@@ -455,6 +513,9 @@ class DataIngestionService:
                     written += self._store.write_event_month(spec, month, frames)
                     queries += len(days)
                     empty += sum(f.empty for f in frames)
+                    for day, frame in zip(days, frames, strict=True):
+                        if not frame.empty:
+                            latest = day
         except TusharePermissionError as error:
             return DownloadResult(
                 spec.name, written, skipped=True, message=str(error), refresh_failed=True
@@ -463,10 +524,15 @@ class DataIngestionService:
             spec.name,
             written,
             message=f"verified_queries={queries}; empty_queries={empty}; raw observations only",
+            provider_latest=latest,
         )
 
     def _download_dataset(
-        self, spec: DatasetSpec, start_date: str, end_date: str
+        self,
+        spec: DatasetSpec,
+        start_date: str,
+        end_date: str,
+        publication: _PublicationWindow | None = None,
     ) -> DownloadResult:
         rows_written = 0
         if spec.fetch_mode in {"paged_events", "paged_options"}:
@@ -475,11 +541,13 @@ class DataIngestionService:
             if spec.name in {"concept", "concept_detail"}:
                 return self._refresh_snapshot(spec, start_date, end_date)
             if spec.fetch_mode == "finance_period_vip":
-                rows_written = self._download_finance(spec, start_date, end_date)
+                rows_written = self._download_finance(spec, start_date, end_date, publication)
             elif spec.fetch_mode == "ts_code_date_range":
-                rows_written = self._download_batched(spec, start_date, end_date)
+                rows_written = self._download_batched(spec, start_date, end_date, publication)
             else:
-                for frame in self._iter_fetch_frames(spec, start_date, end_date):
+                for frame in self._iter_fetch_frames(spec, start_date, end_date, publication):
+                    if publication:
+                        publication.observe(spec, frame)
                     rows_written += self._store.write(spec, frame)
             LOGGER.info(
                 "dataset stored",
@@ -490,6 +558,10 @@ class DataIngestionService:
                     "end": end_date,
                 },
             )
+            if publication:
+                return self._publication_result(
+                    spec, publication, start_date, end_date, rows_written
+                )
             return DownloadResult(spec.name, rows_written=rows_written)
         except TusharePermissionError as error:
             LOGGER.warning("dataset skipped for permission error", extra={"dataset": spec.name})
@@ -500,6 +572,28 @@ class DataIngestionService:
                 message=str(error),
                 refresh_failed=spec.name in {"concept", "concept_detail"},
             )
+
+    def _publication_result(
+        self, spec: DatasetSpec, window: _PublicationWindow, start: str, end: str, rows: int
+    ) -> DownloadResult:
+        targets: tuple[str, ...] = ()
+        if spec.fetch_mode in {"publication_month", "month"}:
+            targets = tuple(iter_months(start, end))
+        elif spec.fetch_mode == "publication_date_range":
+            # A sparse disclosure series has no daily continuity guarantee.
+            targets = self._open_dates(start, end, bootstrap=False)[-1:]
+        elif spec.date_column == "trade_date" and not spec.allow_empty_trading_days:
+            targets = self._open_dates(start, end, bootstrap=False)
+            if (
+                spec.fetch_mode == "trade_date"
+                and not window.observed
+                and window.prior < start
+                and targets
+            ):
+                # With no revision overlap, verify the last stored session upstream
+                # without overwriting its data or calling it a new publication.
+                window.observe(spec, self._trade_day(spec, window.prior, updating=True))
+        return window.result(spec.name, rows, targets)
 
     def _scan_dataset_gaps(
         self,
@@ -648,12 +742,8 @@ class DataIngestionService:
         if spec.fetch_mode != "trade_date":
             return 0
         rows_written = 0
-        params = dict(spec.params)
-        fields = fields_param(spec)
-        if fields is not None:
-            params["fields"] = fields
         for trade_date in report.missing_dates:
-            frame = self._query(spec, trade_date=trade_date, **params)
+            frame = self._trade_day(spec, trade_date)
             if frame.empty:
                 self._handle_empty_fetch(spec, trade_date)
                 continue
@@ -761,13 +851,21 @@ class DataIngestionService:
                 refresh_failed=spec.name in {"concept", "concept_detail"},
             )
 
-    def _download_finance(self, spec: DatasetSpec, start_date: str, end_date: str) -> int:
+    def _download_finance(
+        self,
+        spec: DatasetSpec,
+        start_date: str,
+        end_date: str,
+        publication: _PublicationWindow | None = None,
+    ) -> int:
         if spec.vip_endpoint is None:
             raise ValueError(f"{spec.name} requires a VIP endpoint")
         rows_written = 0
         try:
             for frame in self._iter_finance_vip_frames(spec, start_date, end_date):
                 if not frame.empty:
+                    if publication:
+                        publication.observe(spec, frame)
                     rows_written += self._store.write(spec, frame.drop_duplicates())
             return rows_written
         except TusharePermissionError:
@@ -775,7 +873,9 @@ class DataIngestionService:
                 "VIP finance endpoint unavailable; falling back to per-stock requests",
                 extra={"dataset": spec.name, "endpoint": spec.vip_endpoint},
             )
-            return self._download_finance_fallback(spec, start_date, end_date)
+            return rows_written + self._download_finance_fallback(
+                spec, start_date, end_date, publication
+            )
 
     def _iter_finance_vip_frames(
         self, spec: DatasetSpec, start_date: str, end_date: str
@@ -803,7 +903,13 @@ class DataIngestionService:
                     break
                 offset += page_size
 
-    def _download_finance_fallback(self, spec: DatasetSpec, start_date: str, end_date: str) -> int:
+    def _download_finance_fallback(
+        self,
+        spec: DatasetSpec,
+        start_date: str,
+        end_date: str,
+        publication: _PublicationWindow | None = None,
+    ) -> int:
         rows_written = 0
         frames: list[DataFrame] = []
         for ts_code in self._stock_codes(start_date, end_date):
@@ -822,7 +928,10 @@ class DataIngestionService:
                 continue
             if frame.empty:
                 continue
-            frames.append(self._filter_by_date(spec, frame, start_date, end_date))
+            filtered = self._filter_by_date(spec, frame, start_date, end_date)
+            if publication:
+                publication.observe(spec, filtered)
+            frames.append(filtered)
             if len(frames) >= 100:
                 rows_written += self._store.write(
                     spec, pd.concat(frames, ignore_index=True).drop_duplicates()
@@ -834,13 +943,21 @@ class DataIngestionService:
             )
         return rows_written
 
-    def _download_batched(self, spec: DatasetSpec, start_date: str, end_date: str) -> int:
+    def _download_batched(
+        self,
+        spec: DatasetSpec,
+        start_date: str,
+        end_date: str,
+        publication: _PublicationWindow | None = None,
+    ) -> int:
         rows_written = 0
         frames: list[DataFrame] = []
         batch_size = 100
         for frame in self._iter_fetch_frames(spec, start_date, end_date):
             if frame.empty:
                 continue
+            if publication:
+                publication.observe(spec, frame)
             frames.append(frame)
             if len(frames) >= batch_size:
                 rows_written += self._store.write(spec, pd.concat(frames, ignore_index=True))
@@ -849,8 +966,31 @@ class DataIngestionService:
             rows_written += self._store.write(spec, pd.concat(frames, ignore_index=True))
         return rows_written
 
+    def _trade_day(self, spec: DatasetSpec, day: str, *, updating: bool = False) -> DataFrame:
+        params = dict(spec.params)
+        if fields := fields_param(spec):
+            params["fields"] = fields
+        try:
+            frame = self._query(spec, trade_date=day, **params)
+        except TushareNoDataError:
+            if not updating or spec.allow_empty_trading_days:
+                raise
+            return pd.DataFrame()
+        if updating and frame.empty and not set(spec.primary_key).issubset(frame):
+            raise DataValidationError(f"{spec.name} unverified empty response on {day}")
+        if not frame.empty and (
+            "trade_date" not in frame
+            or not frame.trade_date.astype("string").eq(day).fillna(False).all()
+        ):
+            raise DataValidationError(f"{spec.name} unexpected trade_date for {day}")
+        return frame
+
     def _iter_fetch_frames(
-        self, spec: DatasetSpec, start_date: str, end_date: str
+        self,
+        spec: DatasetSpec,
+        start_date: str,
+        end_date: str,
+        publication: _PublicationWindow | None = None,
     ) -> Iterator[DataFrame]:
         params = dict(spec.params)
         fields = fields_param(spec)
@@ -924,7 +1064,19 @@ class DataIngestionService:
                     if exchange != "BSE" or day >= BSE_MARGIN_START
                 }
                 missing = [exchange for exchange, frame in parts.items() if frame.empty]
-                if len(missing) == len(parts):
+                if publication and missing and day > publication.prior:
+                    # An unsuccessful HTTP response can surface as a columnless
+                    # DataFrame in the SDK. That is not a publication delay.
+                    if any(not set(spec.primary_key).issubset(parts[e]) for e in missing):
+                        raise DataValidationError(f"{spec.name} unverified empty response on {day}")
+                    publication.missing_exchanges[day] = missing
+                    continue
+                if publication and publication.missing_exchanges:
+                    raise DataValidationError(
+                        f"{spec.name} incomplete exchanges before {day}: "
+                        f"{publication.missing_exchanges}"
+                    )
+                if len(missing) == len(parts) and not publication:
                     LOGGER.warning("no margin membership published for %s; no change", day)
                     continue
                 if missing:
@@ -942,7 +1094,7 @@ class DataIngestionService:
             return
         if spec.fetch_mode == "trade_date":
             for trade_date in self._open_dates(start_date, end_date):
-                frame = self._query(spec, trade_date=trade_date, **params)
+                frame = self._trade_day(spec, trade_date, updating=publication is not None)
                 if frame.empty:
                     self._handle_empty_fetch(spec, trade_date)
                     continue
@@ -1026,7 +1178,7 @@ class DataIngestionService:
         try:
             frame = self._query(spec, **params)
         except TushareNoDataError:
-            return pd.DataFrame()
+            return pd.DataFrame(columns=list(spec.required_columns))
         if not len(frame):
             return frame
         if spec.response_row_limit is not None and len(frame) >= spec.response_row_limit:

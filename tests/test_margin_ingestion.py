@@ -230,6 +230,127 @@ def test_margin_no_exchanges_published_no_marker_or_membership(tmp_path):
     assert not store.dataset_dir(spec).exists()
 
 
+def test_update_observes_each_release_frontier_and_retries_missing_exchange(tmp_path):
+    from ashare_quant.data.validation import DataValidator
+
+    released = False
+
+    def respond(endpoint, p):
+        if endpoint == "margin_mkt_d":
+            if p["end_date"] < "20240304":
+                return pd.DataFrame()
+            return pd.DataFrame({"trade_date": ["20240304"], "total_balance": [2]})
+        if p["exchange"] == "BSE" and p["trade_date"] == "20240304" and not released:
+            return eligibility(p["trade_date"], p["exchange"]).iloc[:0]
+        return eligibility(p["trade_date"], p["exchange"])
+
+    service, _, store = ingestion(tmp_path, respond)
+    spec = get_dataset_spec("margin_secs")
+    service.init((spec.name,), "20240301", "20240301")
+    store.write(
+        get_dataset_spec("margin_mkt_d"),
+        pd.DataFrame({"trade_date": ["20240301"], "total_balance": [1]}),
+    )
+    names = (spec.name, "margin_mkt_d")
+    results = service.update(names, "20240304", repair_gaps=True)
+    by_name = {item.dataset: item for item in results}
+    lag = by_name[spec.name]
+    assert lag.provider_latest == "20240301" and lag.pending_dates == ("20240304",)
+    assert "BSE" in lag.message and not lag.refresh_failed
+    assert by_name["margin_mkt_d"].provider_latest == "20240304"
+    assert store.max_date(spec) == "20240301"
+    outcome = DataValidator(store, cutoff="20240304").validate_all(names, downloads=results)
+    assert outcome[0].ok and outcome[0].status == "pending_publication"
+    assert outcome[1].ok and outcome[1].status == "valid"
+    released = True
+    retried = service.update((spec.name,), "20240304")[-1]
+    assert not retried.pending_dates and retried.provider_latest == "20240304"
+    assert store.status(spec).rows == 6
+
+
+def test_unsuccessful_sdk_response_is_not_pending_publication(tmp_path):
+    def respond(_, p):
+        if p["exchange"] == "BSE" and p["trade_date"] == "20240304":
+            return pd.DataFrame()
+        return eligibility(p["trade_date"], p["exchange"])
+
+    service, _, store = ingestion(tmp_path, respond)
+    service.init(("margin_secs",), "20240301", "20240301")
+    with pytest.raises(DataValidationError, match="unverified empty"):
+        service.update(("margin_secs",), "20240304")
+    assert store.max_date(get_dataset_spec("margin_secs")) == "20240301"
+
+
+@pytest.mark.parametrize("missing", ["20240301", "20240304"])
+def test_membership_history_or_internal_hole_is_not_deferred(tmp_path, missing):
+    updating = False
+
+    def respond(_, p):
+        if updating and p["exchange"] == "BSE" and p["trade_date"] == missing:
+            raise TushareNoDataError("no data")
+        return eligibility(p["trade_date"], p["exchange"])
+
+    service, _, store = ingestion(tmp_path, respond)
+    service.init(("margin_secs",), "20240301", "20240301")
+    updating = True
+    with pytest.raises(DataValidationError, match="incomplete exchanges"):
+        service.update(("margin_secs",), "20240305")
+    assert store.max_date(get_dataset_spec("margin_secs")) == "20240301"
+
+
+def test_factor_tail_is_not_production_readiness_or_partial_pair_waiver(tmp_path):
+    from ashare_quant.data.validation import DataValidator
+
+    names = ("daily", "adj_factor")
+    released = False
+
+    def respond(endpoint, p):
+        day = p["trade_date"]
+        if endpoint == "adj_factor" and day == "20240304" and not released:
+            raise TushareNoDataError("no data")
+        codes = ["000001.SZ", "000002.SZ"]
+        if endpoint == "adj_factor":
+            return pd.DataFrame(
+                dict(ts_code=codes[:1] if released else codes, trade_date=day, adj_factor=1.0)
+            )
+        return pd.DataFrame(
+            dict(
+                ts_code=codes,
+                trade_date=day,
+                open=1.0,
+                high=1.0,
+                low=1.0,
+                close=1.0,
+                vol=1.0,
+                amount=1.0,
+            )
+        )
+
+    service, provider, store = ingestion(tmp_path, respond)
+    service.init(names, "20240301", "20240301")
+    provider.calls.clear()
+    updated = service.update(names, "20240304", repair_gaps=True)
+    assert updated[-1].pending_dates == ("20240304",)
+    assert updated[-1].provider_latest == "20240301"
+    assert [p["trade_date"] for n, p in provider.calls if n == "adj_factor"] == [
+        "20240304",
+        "20240301",
+    ]
+    validator = DataValidator(store, cutoff="20240304")
+    waiting = validator.validate_all(names, downloads=updated)[1]
+    assert waiting.status == "pending_publication"
+    assert any("checked_through=20240301" in w for w in waiting.warnings)
+    assert not any("SECURITY_COVERAGE CRITICAL" in w for w in waiting.warnings)
+    assert not validator.validate_all(names)[1].ok
+    assert service.scan_gaps(("adj_factor",), "20240301", "20240304")[0].missing_dates == (
+        "20240304",
+    )
+    released = True
+    partial = service.update(names, "20240304")
+    assert not validator.validate_all(names, downloads=partial)[1].ok
+    assert not validator.validate_all(names, downloads=updated)[1].ok
+
+
 def test_margin_unseeded_update_skips_calendar_dependency_and_download(tmp_path):
     service, provider, _ = ingestion(tmp_path, lambda *_: pytest.fail("unbounded request"))
     names = ("margin_secs", "margin_mkt_d", "margin_mkt_m")
