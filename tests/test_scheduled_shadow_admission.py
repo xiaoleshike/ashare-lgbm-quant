@@ -20,7 +20,7 @@ from ashare_quant.monitoring.performance.service import PerformanceMonitoringSer
 from ashare_quant.monitoring.performance_observation import service
 from ashare_quant.monitoring.performance_observation.storage import observation_source_identity
 from ashare_quant.orchestration import shadow_qualification
-from ashare_quant.orchestration.lock import production_lock
+from ashare_quant.orchestration.lock import production_lock, release_production_lock
 from ashare_quant.orchestration.publication_access import report_owner
 from ashare_quant.orchestration.scheduler import ProductionScheduler
 from ashare_quant.utils.manifest import atomic_write_json
@@ -80,7 +80,8 @@ def monitor(obs, day):
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["current", "cf501b1"])
-def test_timer_to_closed_loop_and_monitor_reader(tmp_path, monkeypatch, legacy):
+@pytest.mark.parametrize("busy", [False, True], ids=["free", "wait-for-update"])
+def test_timer_to_closed_loop_and_monitor_reader(tmp_path, monkeypatch, legacy, busy):
     pipeline, _ = make_pipeline(tmp_path)
     with monkeypatch.context() as producer_patch:
         if legacy:
@@ -104,7 +105,14 @@ def test_timer_to_closed_loop_and_monitor_reader(tmp_path, monkeypatch, legacy):
         now=lambda: datetime.fromisoformat("2024-01-15T19:31:00+08:00"),
     )
     monkeypatch.setenv("INVOCATION_ID", "timer-fixture")
-    result = scheduler.run(None, invocation_source="systemd_timer")
+    if busy:
+        with production_lock(pipeline.lock_path, command="ashare-quant data update") as held:
+            scheduler._sleeper = lambda _: release_production_lock(held)
+            result = scheduler.run(None, invocation_source="systemd_timer")
+            assert held.released
+        assert read(result.invocation_manifest)["lock_wait"]["retries"] == 1
+    else:
+        result = scheduler.run(None, invocation_source="systemd_timer")
     assert result.status == "success", result
     receipt = read(obs.reports_root / "20240115" / "closed_loop_manifest.json")
     stages = {stage["name"]: stage for stage in receipt["stages"]}

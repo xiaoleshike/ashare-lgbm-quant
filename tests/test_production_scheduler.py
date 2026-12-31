@@ -5,14 +5,22 @@ import os
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+from tests.test_production_pipeline import make_pipeline
 
 from ashare_quant.config.settings import AppSettings
 from ashare_quant.data.datasets import ALL_DATASETS, get_dataset_spec
 from ashare_quant.data.exceptions import DataValidationError
 from ashare_quant.data.storage import ParquetDataStore
+from ashare_quant.orchestration import scheduler as scheduler_module
+from ashare_quant.orchestration.lock import (
+    ProductionLockError,
+    production_lock,
+    release_production_lock,
+)
 from ashare_quant.orchestration.production import ProductionPipelineResult
 from ashare_quant.orchestration.publication import REQUIRED_REPORT_ARTIFACTS
 from ashare_quant.orchestration.run_manifest import (
@@ -245,6 +253,140 @@ def test_scheduler_manifest_records_systemd_context(tmp_path: Path, monkeypatch)
     assert run_manifest["scheduler_invocation_id"] == invocation["invocation_id"]
     assert run_manifest["resolved_as_of"] == "20260724"
     assert run_manifest["timezone"] == "Asia/Shanghai"
+
+
+@pytest.fixture
+def locked_timer(tmp_path, monkeypatch):
+    pipeline, calls = make_pipeline(tmp_path, include_paper_trading=True)
+    monkeypatch.setenv("INVOCATION_ID", "production-service")
+    monkeypatch.setenv("ASHARE_QUANT_INVOCATION_SOURCE", "systemd_timer")
+    scheduler = ProductionScheduler(
+        settings=AppSettings(),
+        raw_store=calendar_store(tmp_path, ("20240105",)),
+        pipeline=pipeline,
+        reports_root=tmp_path / "reports",
+        runs_root=tmp_path / "runs",
+        now=lambda: datetime.fromisoformat("2024-01-05T19:30:23+08:00"),
+        sleeper=lambda _: pytest.fail("unexpected wait"),
+    )
+    with production_lock(pipeline.lock_path, command="ashare-quant data update") as holder:
+        yield scheduler, holder, calls
+
+
+def test_timer_waits_before_run_then_publishes_and_runs_paper_once(locked_timer):
+    scheduler, holder, calls = locked_timer
+    sleeps = []
+
+    def release_after_two_polls(seconds):
+        assert not calls and not list(scheduler.runs_root.glob("[0-9]*/*/manifest.json"))
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            release_production_lock(holder)
+
+    scheduler._sleeper = release_after_two_polls
+    result = scheduler.run(None)
+    assert result.status == "success", result
+    assert sleeps == [30, 30]
+    assert calls.count("model_predict") == calls.count("paper_trading_daily") == 1
+    receipt = read_json(result.invocation_manifest)
+    assert receipt["lock_wait"]["retries"] == 2
+    assert "data update" in receipt["lock_wait"]["last_error"]
+    assert len(receipt["attempts"]) == 1
+    assert receipt["service_execution_id"] == "production-service"
+    assert receipt["scheduler_trigger_time"] == "2024-01-05T19:30:23+08:00"
+    assert len(list(scheduler.runs_root.glob("[0-9]*/*/manifest.json"))) == 1
+
+
+def test_timer_exhausted_lock_wait_preserves_owner_and_never_starts(locked_timer):
+    scheduler, holder, calls = locked_timer
+    owner = holder.path.read_bytes()
+    sleeps = []
+    scheduler._sleeper = sleeps.append
+    result = scheduler.run(None)
+    assert result.exit_code == 3 and result.pipeline_run_id is None
+    assert sleeps == [30] * 120
+    assert not calls and holder.path.read_bytes() == owner
+    receipt = read_json(result.invocation_manifest)
+    assert receipt["status"] == "failed" and receipt["lock_wait"]["retries"] == 120
+    assert "data update" in receipt["error_message"]
+
+
+def test_timer_lock_wait_does_not_start_after_oversleep(locked_timer, monkeypatch):
+    scheduler, holder, calls = locked_timer
+    clock = 0
+    monkeypatch.setattr(scheduler_module, "time_module", SimpleNamespace(monotonic=lambda: clock))
+
+    def oversleep(seconds):
+        nonlocal clock
+        assert seconds == 30
+        clock += 3601
+        release_production_lock(holder)
+
+    scheduler._sleeper = oversleep
+    result = scheduler.run(None)
+    assert result.exit_code == 3 and result.pipeline_run_id is None
+    assert "deadline" in result.error_message and not calls
+    assert read_json(result.invocation_manifest)["lock_wait"]["retries"] == 1
+
+
+@pytest.mark.parametrize("change", ["midnight", "calendar", "complete", "partial"])
+def test_timer_rechecks_session_and_publication_after_lock_wait(tmp_path, locked_timer, change):
+    scheduler, holder, calls = locked_timer
+
+    def change_while_waiting(_):
+        release_production_lock(holder)
+        if change == "midnight":
+            scheduler._now = lambda: datetime.fromisoformat("2024-01-06T00:00:01+08:00")
+        elif change == "calendar":
+            scheduler.raw_store.write(
+                get_dataset_spec("trade_cal"),
+                pd.DataFrame([{"exchange": "SSE", "cal_date": "20240105", "is_open": 0}]),
+            )
+        elif change == "complete":
+            publish_completed_run(tmp_path, "20240105", "other", status="success")
+        else:
+            folder = scheduler.reports_root / "20240105"
+            folder.mkdir(parents=True)
+            (folder / "summary.json").touch()
+
+    scheduler._sleeper = change_while_waiting
+    result = scheduler.run(None)
+    assert not calls and holder.released and result.resolved_as_of == "20240105"
+    if change == "complete":
+        assert result.status == "skipped" and result.skipped_reason == "already_successful"
+    else:
+        assert result.status == "failed" and result.exit_code != 0
+        if change == "partial":
+            assert "PUBLICATION_INCOMPLETE" in result.error_message
+
+
+@pytest.mark.parametrize("case", ["manual", "explicit", "dry", "no_service_id", "early"])
+def test_lock_wait_only_for_scheduled_production(locked_timer, monkeypatch, case):
+    scheduler, holder, calls = locked_timer
+    if case == "no_service_id":
+        monkeypatch.delenv("INVOCATION_ID")
+    if case == "early":
+        scheduler._now = lambda: datetime.fromisoformat("2024-01-05T19:00:00+08:00")
+    result = scheduler.run(
+        "20240105" if case == "explicit" else None,
+        dry_run=case == "dry",
+        invocation_source="manual_cli" if case == "manual" else None,
+    )
+    assert result.exit_code == 3 and not calls and not holder.released
+    assert "lock_wait" not in read_json(result.invocation_manifest)
+
+
+def test_unclassified_lock_error_never_restarts_production(locked_timer, monkeypatch):
+    scheduler, holder, calls = locked_timer
+    release_production_lock(holder)
+
+    def fail(*args, **kwargs):
+        calls.append("started")
+        raise ProductionLockError("not an admission failure")
+
+    monkeypatch.setattr(scheduler.pipeline, "run", fail)
+    result = scheduler.run(None)
+    assert result.exit_code == 3 and calls == ["started"]
 
 
 def test_failed_pipeline_returns_nonzero_and_preserves_failure_manifest(tmp_path: Path) -> None:

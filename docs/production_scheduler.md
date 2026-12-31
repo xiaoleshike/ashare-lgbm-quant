@@ -76,7 +76,9 @@ in the checked scope, 1 means findings (including malformed invocations), 2
 means invalid inputs or no coherent snapshot, and 3 means a busy writer.
 The audit opens the existing configured `paths.runs/.production.lock` read-only
 with nonblocking shared flock. It does not create the file or change its owner
-metadata. Avoid writer windows: a writer will also fail fast against this lock.
+metadata. Avoid writer windows: the shared lock blocks writer admission.
+Only eligible scheduled production retries a busy lock as described below;
+other writers still fail fast.
 Run and scheduler records are read from the same directory as the CLI writer
 (the `runs` sibling of the Paper root). Scheduler inventory is compared before
 and after inspection because invocation receipts can change outside the lock.
@@ -245,6 +247,21 @@ retry is deliberately reduced, `production.scheduler.max_pipeline_attempts` can
 be raised to at most three; only timeout, connection, rate-limit, and temporary
 service failures are retried. Readiness, schema, provenance, and model failures
 are never retried.
+
+Lock contention **before the first run starts** has a separate admission budget.
+Only automatic weekday production from `systemd_timer` at or after 19:30 local
+time with a systemd invocation ID waits for the shared writer lock. It polls
+every 30 seconds for at most one hour within the three-hour service timeout.
+The original scheduler receipt retains the trigger time and service ID;
+`lock_wait` records the retry count, interval and last conflict. Waiting does
+not create production runs or consume pipeline attempts.
+
+Each retry rechecks the local day, trading calendar and publication. A complete
+publication follows the normal skip policy; incomplete publication, a changed
+session or crossing midnight stops the invocation. Exhausted contention exits
+with code 3. Never remove the lock or replay a partially executed run. Manual,
+explicit-date, dry-run and weekly full-update invocations do not get this
+wait, nor do lock errors after admission.
 
 For recovery, first reconcile the exact date, invocation, run and failed stage.
 Do not start the service to backfill history: it resolves the current local

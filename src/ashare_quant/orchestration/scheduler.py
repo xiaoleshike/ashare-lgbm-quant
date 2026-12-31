@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time as time_module
 from collections.abc import Callable
@@ -25,7 +26,7 @@ from ashare_quant.orchestration.lock import (
     ProductionLockError,
     production_lock,
 )
-from ashare_quant.orchestration.production import ProductionPipelineResult
+from ashare_quant.orchestration.production import ProductionPipelineResult, ProductionStartBusyError
 from ashare_quant.orchestration.publication import (
     guard_publication,
     validate_production_publication,
@@ -42,6 +43,11 @@ from ashare_quant.orchestration.session_calendar import calendar_flags as calend
 from ashare_quant.utils.manifest import atomic_write_json
 
 type SchedulerStatus = Literal["success", "failed", "skipped"]
+
+LOGGER = logging.getLogger(__name__)
+# Reserve at least two hours of the production unit's three-hour budget for work.
+_LOCK_POLL_SECONDS = 30
+_LOCK_WAIT_SECONDS = 3600
 
 
 class ProductionPipelineService(Protocol):
@@ -130,6 +136,22 @@ class SchedulerInvocation:
         self.payload["resolved_as_of"] = as_of
         atomic_write_json(self.path, self.payload)
 
+    def record_lock_wait(self, retries: int, error: ProductionStartBusyError) -> None:
+        """Keep admission waits separate from pipeline attempts and their run IDs."""
+        self.payload["lock_wait"] = {
+            "retries": retries,
+            "poll_seconds": _LOCK_POLL_SECONDS,
+            "last_error": str(error),
+        }
+        atomic_write_json(self.path, self.payload)
+        LOGGER.warning(
+            "Production admission busy; invocation=%s retry=%s delay=%ss: %s",
+            self.invocation_id,
+            retries,
+            _LOCK_POLL_SECONDS,
+            error,
+        )
+
     def add_attempt(self, run_id: str | None, status: str, error_message: str | None) -> None:
         """Append one independently manifested pipeline attempt."""
 
@@ -197,6 +219,17 @@ class ProductionScheduler:
 
         trigger_time = self._now()
         source = invocation_source or os.environ.get("ASHARE_QUANT_INVOCATION_SOURCE", "manual_cli")
+        service_id = os.environ.get("INVOCATION_ID")
+        local = trigger_time.astimezone(ZoneInfo(self.settings.production.timezone))
+        can_wait = (
+            requested_as_of is None
+            and not dry_run
+            and source == "systemd_timer"
+            and bool(service_id and service_id.strip())
+            and local.weekday() < 5
+            and local.time() >= time(19, 30)
+        )
+        deadline = time_module.monotonic() + _LOCK_WAIT_SECONDS
         command = "ashare-quant pipeline production"
         if requested_as_of is not None:
             command += f" --as-of {requested_as_of}"
@@ -208,7 +241,7 @@ class ProductionScheduler:
             timezone=self.settings.production.timezone,
             requested_as_of=requested_as_of,
             trigger_time=trigger_time,
-            service_execution_id=os.environ.get("INVOCATION_ID"),
+            service_execution_id=service_id,
             command=command,
         )
 
@@ -247,8 +280,21 @@ class ProductionScheduler:
             invocation.resolve(resolved)
 
         attempts = self.settings.production.scheduler.max_pipeline_attempts
-        for attempt in range(1, attempts + 1):
+        attempt = 1
+        waits = 0
+        while True:
             try:
+                if waits:
+                    now = self._now()
+                    if now.astimezone(local.tzinfo).date() != local.date():
+                        raise ProductionLockError("production lock wait crossed local midnight")
+                    if attempt == 1 and time_module.monotonic() >= deadline:
+                        raise ProductionLockError("production lock wait deadline reached")
+                    current = resolve_automatic_production_date(
+                        self.raw_store, self.settings, now=now
+                    )
+                    if current.status != "run" or current.resolved_as_of != resolved:
+                        raise DataValidationError("production session changed during lock wait")
                 if not dry_run and guard_publication(
                     self.reports_root,
                     self.runs_root,
@@ -271,10 +317,21 @@ class ProductionScheduler:
                     invocation_source=source,
                     scheduler_trigger_time=trigger_time.isoformat(),
                     scheduler_invocation_id=invocation.invocation_id,
-                    service_execution_id=os.environ.get("INVOCATION_ID"),
+                    service_execution_id=service_id,
                     timezone=self.settings.production.timezone,
                 )
             except Exception as error:  # noqa: BLE001 - preserve scheduler audit on lock/runtime error.
+                if (
+                    isinstance(error, ProductionStartBusyError)
+                    and can_wait
+                    and attempt == 1
+                    and waits < _LOCK_WAIT_SECONDS // _LOCK_POLL_SECONDS
+                    and time_module.monotonic() + _LOCK_POLL_SECONDS <= deadline
+                ):
+                    waits += 1
+                    invocation.record_lock_wait(waits, error)
+                    self._sleeper(_LOCK_POLL_SECONDS)
+                    continue
                 message = f"{type(error).__name__}: {error}"
                 invocation.add_attempt(None, "failed", message)
                 invocation.finish("failed", error_message=message)
@@ -331,7 +388,7 @@ class ProductionScheduler:
             self._sleeper(
                 self.settings.production.scheduler.retry_backoff_seconds * (2 ** (attempt - 1))
             )
-        raise AssertionError("scheduler attempt loop must return")
+            attempt += 1
 
 
 class FullDataUpdateScheduler:

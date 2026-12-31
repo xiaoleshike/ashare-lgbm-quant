@@ -48,6 +48,7 @@ from ashare_quant.orchestration.daily import (
 from ashare_quant.orchestration.freshness import GateResult
 from ashare_quant.orchestration.lock import (
     DEFAULT_PRODUCTION_LOCK_PATH,
+    ProductionLockError,
     production_lock,
 )
 from ashare_quant.orchestration.publication import (
@@ -106,6 +107,10 @@ CLOSED_LOOP_STAGE_NAMES = (
     "publish_closed_loop_manifest",
 )
 DRY_RUN_STAGE_NAMES = ("dry_run_validation", "manifest_planning")
+
+
+class ProductionStartBusyError(ProductionLockError):
+    """The outer lock was unavailable before creating a run or executing any stage."""
 
 
 class ReadinessService(Protocol):
@@ -451,7 +456,12 @@ class ProductionPipeline:
         command = f"ashare-quant pipeline production --as-of {as_of}"
         if dry_run:
             command += " --dry-run"
-        with production_lock(self.lock_path, command=command) as lock, ExitStack() as scope:
+        with ExitStack() as scope:
+            # Only this acquisition is safe to retry. Later lock errors may follow writes.
+            try:
+                lock = scope.enter_context(production_lock(self.lock_path, command=command))
+            except ProductionLockError as error:
+                raise ProductionStartBusyError(str(error)) from error
             production_stages = (
                 (
                     *PRODUCTION_STAGE_NAMES[:-1],
