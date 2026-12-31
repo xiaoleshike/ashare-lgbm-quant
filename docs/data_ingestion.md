@@ -779,6 +779,33 @@ against both calendars. It retains exit 4 for any unresolved day in the
 requested range even if final structural validation succeeds. A failed
 validation or any other error must be investigated before resuming.
 
+#### Offline review of quarantined TS quotes and THS rankings
+
+From the project root, `scripts/data_checks/board_gap_review.py` checks
+the two calendars, checkpoints and stored partitions by week under the
+production snapshot lock. It does not request data. For example:
+
+```bash
+.venv/bin/python -B scripts/data_checks/board_gap_review.py freeze \
+  --storage-root .local/board-history-v1 --start-date 20250328 --end-date 20261229
+```
+
+Record both returned values. Pin the manifest SHA256, then use
+`verify --artifact` with that exact path. The diagnostic under
+`reports/board_gap_diagnostics/` contains the session inventory and **only**
+the affected captures, not a snapshot of every valid session. Verification
+replays the embedded response bytes and dated TS directory slices without
+needing the mutable store, and compares all three derived tables and summary.
+
+- `quote_observations.parquet` preserves received rows and page provenance;
+  `missing_quotes.parquet` holds the absent keys separately, with no prices.
+- `ranking_observations.parquet` retains all historical times and ranks with
+  exclusion reasons. The Shanghai 19:30 cutoff and depth 20 are diagnostic.
+  A rank timestamp alone cannot establish historical receipt by the cutoff.
+- A successful replay does **not** close a gap. Source status stays
+  `INCOMPLETE`; neither modeling nor execution is authorized. Do not copy
+  these tables into the daily store or use them as resume checkpoints.
+
 #### Ranking time and research sections
 
 The daily store, old checkpoints and quarantines remain unchanged.

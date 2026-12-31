@@ -374,6 +374,109 @@ def test_retry_and_cooldown_belong_to_client(wire: Wire, caplog: pytest.LogCaptu
     assert FIXTURE not in caplog.text and "unreviewed" not in caplog.text
 
 
+@pytest.mark.parametrize("fault", ["none", "page", "table", "missing", "directory"])
+def test_board_gap_review_is_offline_and_never_patches_history(tmp_path, monkeypatch, wire, fault):
+    import pandas as pd
+    from scripts.data_checks import board_gap_review as review
+
+    from ashare_quant.data.storage import ParquetDataStore
+
+    cfg = AppSettings(tushare_token=SecretStr(FIXTURE))
+    cfg.paths.runs = tmp_path / "runs"
+    cfg.paths.parquet_store = tmp_path / "raw"
+    monkeypatch.setattr(cli, "load_settings", lambda _: cfg)
+    store = ParquetDataStore(cfg.paths.parquet_store)
+    store.write(
+        get_dataset_spec("trade_cal"), pd.DataFrame([dict(exchange="SSE", cal_date=DAY, is_open=1)])
+    )
+    root = tmp_path / "history"
+    output = tmp_path / "reports"
+    rows = [
+        [f"885{i:03}.TI", DAY, i, "概念板块", f"2026-01-27 {hour}:00:00"]
+        for hour in (18, 21)
+        for i in range(1, 21)
+    ]
+    wire.replies.extend(
+        [
+            _board_reply("exchange cal_date is_open", [["SSE", DAY, 1]]),
+            _board_reply(
+                "ts_code trade_date name count",
+                [
+                    ["800001.TS", DAY, "A", 1],
+                    ["800002.TS", DAY, "B", 1],
+                ],
+            ),
+            _board_reply("ts_code trade_date close", [["800001.TS", DAY, 15.2]]),
+            _board_reply("ts_code trade_date rank data_type rank_time", rows),
+        ]
+    )
+    args = [
+        "data",
+        "--storage-root",
+        str(root),
+        "board-backfill",
+        "--dataset",
+        "ts_daily",
+        "--dataset",
+        "ths_hot",
+        "--start-date",
+        DAY,
+        "--end-date",
+        DAY,
+        "--quarantine-quote-gaps",
+        "--quarantine-ranking-gaps",
+    ]
+    assert cli.main([*args, "--execute"]) == 4
+    wire.calls.clear()
+    if fault == "missing":
+        (root / "_quarantine" / "ths_hot" / DAY).rename(tmp_path / "missing")
+        with pytest.raises(DataValidationError, match="missing checkpoint"):
+            review.freeze(cfg, root, output, DAY, DAY)
+        assert not output.exists()
+        return
+    path = review.freeze(cfg, root, output, DAY, DAY)
+    assert review.freeze(cfg, root, output, DAY, DAY) == path
+    assert cli.main(args) == 4
+    assert not (root / "ts_daily").exists() and not (root / "ths_hot").exists()
+    assert not wire.calls
+    root.rename(tmp_path / "detached")
+    summary = review.verify(path)
+    assert summary["source_status"] == "INCOMPLETE"
+    assert summary["model_authorized"] is False
+    assert summary["eligible_sections"] == 0
+    assert summary["missing_codes"] == {"800002.TS": 1}
+    prices = pd.read_parquet(path / "quote_observations.parquet")
+    assert prices.ts_code.tolist() == ["800001.TS"]
+    missing = pd.read_parquet(path / "missing_quotes.parquet")
+    assert missing.ts_code.tolist() == ["800002.TS"] and "close" not in missing
+    ranks = pd.read_parquet(path / "ranking_observations.parquet")
+    assert ranks.ts_code.nunique() == 20 and len(ranks) == 40
+    assert ranks.time_exclusion.value_counts().to_dict() == {
+        "AFTER_CUTOFF": 20,
+        "AVAILABILITY_UNVERIFIED": 20,
+    }
+    if fault == "none":
+        return
+    if fault == "table":
+        target = path / "ranking_observations.parquet"
+        ranks.loc[0, "rank"] = 3
+        ranks.to_parquet(target, index=False)
+    elif fault == "directory":
+        target = next((path / "sources").rglob("slice.parquet"))
+        target.write_bytes(target.read_bytes() + b"x")
+    else:
+        target = next((path / "sources").rglob("page-000.json"))
+        target.write_bytes(target.read_bytes() + b" ")
+    marker = path / "manifest.json"
+    meta = json.loads(marker.read_bytes())
+    meta["artifact_hashes"][str(target.relative_to(path))] = hashlib.sha256(
+        target.read_bytes()
+    ).hexdigest()
+    marker.write_text(json.dumps(meta))
+    with pytest.raises(DataValidationError):
+        review.verify(path)
+
+
 def _board_reply(fields, rows, more=False):
     data = {"items": rows, "fields": fields.split(), "has_more": more}
     return json.dumps({"code": 0, "data": data}, indent=1).encode()
