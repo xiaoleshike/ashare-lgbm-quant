@@ -4,6 +4,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from ashare_quant.data.source_policy import RETIRED_DATASETS
+
+RANKING_SOURCES = frozenset(
+    {
+        "ths_hot",
+        "dc_hot",
+        "board_ranking_observations",
+        "board_ranking_section",
+        "board_ranking_observations_v1",
+        "board_ranking_section_v1",
+    }
+)
+
+BLOCKED_FEATURE_SOURCES = RANKING_SOURCES | RETIRED_DATASETS
+
 INDUSTRY_FEATURE_DISABLED_REASON = (
     "disabled: current stock_basic.industry is not a verified point-in-time historical source"
 )
@@ -365,7 +380,33 @@ def build_feature_registry() -> tuple[FeatureSpec, ...]:
                 description=f"Within-industry percentile rank of {base_name}.",
             )
         )
-    return tuple(disable_unsafe_feature(spec) for spec in specs)
+    return secure_registry(specs)
+
+
+def secure_registry(specs: list[FeatureSpec]) -> tuple[FeatureSpec, ...]:
+    """Block ranking and retired inputs, including transitive transforms in any order."""
+    blocked = set(BLOCKED_FEATURE_SOURCES)
+    while True:
+        prior = len(blocked)
+        for spec in specs:
+            if any(
+                name.split(".", 1)[0] in blocked
+                for name in (*spec.source_datasets, *spec.required_source_columns)
+            ):
+                blocked.add(spec.name)
+        if len(blocked) == prior:
+            break
+    return tuple(
+        replace(
+            spec,
+            point_in_time_safe=False,
+            enabled=False,
+            disabled_reason="disabled: retired sources and research-only rankings are excluded",
+        )
+        if spec.name in blocked
+        else disable_unsafe_feature(spec)
+        for spec in specs
+    )
 
 
 def disable_unsafe_feature(spec: FeatureSpec) -> FeatureSpec:

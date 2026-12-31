@@ -1,8 +1,13 @@
 # Tushare 增量数据与 MCP 研究路线图
 
-更新：2026-12-29。本仓 A 股日频研究、可执行性诊断和本地人工复核。初次调研仅查代码、目录名和公开文档；后续按操作员授权，分两轮对 17 + 9 个积分接口做有界只读核验，MCP 仅远程握手与列工具。下文不授予进一步采集、采购、外发、训练或交易权限。
+更新：2026-12-31。本仓 A 股日频研究、可执行性诊断和本地人工复核。初次调研仅查代码、目录名和公开文档；后续按操作员授权，分两轮对 17 + 9 个积分接口做有界只读核验，MCP 仅远程握手与列工具。下文不授予进一步采集、采购、外发、训练或交易权限。
 
-**已接入原始数据，尚未引入模型。** [26 项显式选择的研究源](data_ingestion.md#research-observations)不改八个默认源、不随周全量自动采集。申万行情不能代替历史行业归属。批量采集与本机临时查询走两条独立路径。
+**已接入原始数据，尚未引入模型。** [25 项在用的显式研究源](data_ingestion.md#research-observations)不改八个默认源、不随周全量自动采集。申万行情不能代替历史行业归属。批量采集与本机临时查询走两条独立路径。
+
+**东财五项已停用。** `dc_index`、`dc_daily`、`dc_member`、`dc_hot`、`moneyflow_ind_dc`
+仅保留[历史只读核验](data_ingestion.md#retired-eastmoney-sources)，退出采集、补缺、
+回填和后续研究计划。下文含东财的接口编号、样本和耗时均为历史记录，
+不再据此估算当前十项板块回填预算。未解决的历史缺口不改为已完成。
 
 ## 2026-12-29 增量验收
 
@@ -49,15 +54,11 @@ Parquet SHA256：`4be8a59f6b68ec10122bd7400972c884a7555f18ba4d6a4520ee9a1f5eb81d
 到达上限后的重取路径只用离线测试，未在线触发。两日旧数据作为本地
 输入重建 14 项，共 766747 行逐值相同；复验与再次执行均未请求接口。
 
-1. 在新隔离根按[分段命令](data_ingestion.md#resumable-board-segments)试跑
-   12 月 21 至 25 日，保留日志，回看 25 日同花顺标识集合。此次没有启动试跑。
-2. 先按数据源核对目录、行情和成员，缺失日期、板块、目录数量不符或
-   跨页重复均需定位。目录无独立数量的东财只能核验每个目录键出现，
-   不可宣称成分总量得到外部证明。
-3. 通过后按各源可用起点分周倒排，避免生产时段。先轻量行情及榜单，
-   再通达信、东财、TS 成员，逐月执行 gaps 和 validate。按两日规模外推，
-   每五个交易日约 26 分钟，仅作排程参考。完整切片可复用，但新日期首次
-   采集仍需逐板块请求。分段命令不会推断新交易日或自动安排后续工作。
+1. 按[分段命令](data_ingestion.md#resumable-board-segments)先只读核验隔离根内
+   `light` 八项。旧回执如包含东财，保留原始范围，不改写为新组的验收结果。
+2. 核对各源目录、行情和成员，缺失日期、板块、目录数量不符或跨页重复均需定位。
+3. 经授权后按各源可用起点分周倒排，避免生产时段。先轻量行情及榜单，
+   再通达信、TS 成员，逐月执行 gaps 和 validate。完整切片可复用。
 
 ### 新增九项研究观察
 
@@ -73,7 +74,7 @@ Parquet SHA256：`4be8a59f6b68ec10122bd7400972c884a7555f18ba4d6a4520ee9a1f5eb81d
 | P1 | sw_daily | 20261228 | 439 | .SI 指数，不是个股 |
 | P1 | margin_coll | 20261228、000001.SZ | 1 | 按参数表要求单证券；不尝试示例中的其他接口 |
 | P2 | moneyflow_cnt_ths | 20261228 | 386 | 净额以亿元计 |
-| P2 | moneyflow_ind_dc | 20261228 | 1102 | 概念 576、行业 495、地域 31；净额以元计 |
+| 已停用 | moneyflow_ind_dc | 20261228 | 1102 | 历史样本：概念 576、行业 495、地域 31；净额以元计 |
 | P2 | limit_step | 20261228 | 7 | 2 连板 5、3 连板 2，保留原始字段 |
 
 后续操作员可分组试采。先核对返回行数、跳过与空响应，再决定是否扩展。
@@ -89,9 +90,9 @@ today=$(TZ=Asia/Shanghai date +%Y%m%d)
 "${q[@]}" init --dataset daily_info --dataset index_dailybasic --start-date 20261228 --end-date 20261228
 "${q[@]}" init --dataset sw_daily --start-date 20261228 --end-date 20261228
 "${q[@]}" init --dataset margin_coll --source-code 000001.SZ --start-date 20261228 --end-date 20261228
-"${q[@]}" init --dataset moneyflow_cnt_ths --dataset moneyflow_ind_dc --dataset limit_step --start-date 20261228 --end-date 20261228
+"${q[@]}" init --dataset moneyflow_cnt_ths --dataset limit_step --start-date 20261228 --end-date 20261228
 "${q[@]}" validate --dataset bse_mapping --dataset new_share --dataset daily_info --dataset index_dailybasic \
-  --dataset sw_daily --dataset margin_coll --dataset moneyflow_cnt_ths --dataset moneyflow_ind_dc --dataset limit_step
+  --dataset sw_daily --dataset margin_coll --dataset moneyflow_cnt_ths --dataset limit_step
 ```
 
 ## 首批 17 项调研记录

@@ -477,11 +477,11 @@ stock daily prices, adjustment factors, daily basic indicators, suspensions, pri
 limits, and selected index daily bars. This prevents an accidental `data init` from
 starting a very large multi-domain download.
 
-**Cold-start hazard:** `--all-datasets` selects the registry, not datasets already on
-disk; it takes precedence over `--dataset`. On `update`, a missing maximum ordinarily
+**Cold-start hazard:** `--all-datasets` selects the active registry, not datasets already on
+disk. Do not combine it with `--dataset`. On `update`, a missing maximum ordinarily
 starts at `data.default_start_date` (20100101 in the checked-in config). The scheduled
 full-update inherits this behavior for specs without a bounded-init guard. The three
-margin additions and the fourteen dated board feeds below are guarded. The
+margin additions and the ten active dated board feeds below are guarded. The
 research observations require explicit selection even when seeded. Older
 expensive optional feeds are not guarded.
 `--end-date` is a ceiling,
@@ -505,8 +505,8 @@ Currently configured extended datasets include:
 - Special datasets: `concept`, `concept_detail`, `moneyflow`, `moneyflow_hsgt`,
   `broker_recommend`, `cyq_chips`, `cyq_perf`, `stk_factor`.
 - [Board quotes and constituents, rankings and limit pools](#board-sources):
-  `ts_index`, `ts_daily`, `ts_member`, `ths_daily`, `dc_index`, `dc_daily`,
-  `dc_member`, `tdx_index`, `tdx_daily`, `tdx_member`, `ths_hot`, `dc_hot`,
+  `ts_index`, `ts_daily`, `ts_member`, `ths_daily`,
+  `tdx_index`, `tdx_daily`, `tdx_member`, `ths_hot`,
   `limit_list_d`, `limit_list_ths`.
 - Macro data: `cn_gdp`, `cn_cpi`, `cn_ppi`, `cn_m`.
 - [Research observations](#research-observations): risk warnings, disclosures,
@@ -520,6 +520,24 @@ The global request ceiling is configured by `data.rate_limit_per_minute`. Endpoi
 with stricter service-specific limits use `data.endpoint_rate_limits_per_minute`;
 `cyq_chips` is paced at 200 requests per minute independently of the global ceiling.
 
+### Retired Eastmoney sources
+
+`dc_index`, `dc_daily`, `dc_member`, `dc_hot` and `moneyflow_ind_dc` are
+**archive-only**, even when seeded. Scheduled full updates, `--all-datasets`
+and default validation exclude them. Remove these names from old scripts:
+explicit `init`, `update`, gap repair and `board-backfill --execute` reject the
+whole batch before the first request. Direct Parquet store writes are also
+blocked. Do not resume an old Eastmoney group.
+Neither new research ranking sections nor model features may use them.
+Stock `moneyflow` and THS `moneyflow_cnt_ths` remain separate active sources.
+
+`data status` marks retired entries. Explicit `validate`, applicable `gaps`
+checks and verification-only `board-backfill` still read historical data.
+Use the original isolated root, dates, dataset names and quarantine flags,
+without `--execute`. Prior gaps remain gaps; passing a smaller active batch
+does not certify an old batch. Do not delete or rewrite historical raw files,
+captures, partitions or checkpoints.
+
 ### Board sources
 
 These are optional **raw research data**, not an input to daily production,
@@ -532,9 +550,8 @@ See also the [Tushare research roadmap](tushare_research_roadmap.md).
 |---|---|
 | [ts_index](https://tushare.pro/document/2?doc_id=555), [ts_daily](https://tushare.pro/document/2?doc_id=556), [ts_member](https://tushare.pro/document/2?doc_id=557) | From 20250328, caps 3000/3000/6000. Directory and members in the morning, bars around 19:00. Historical index names and classification can be **current** metadata. Preserve the dated `count` and expose it as `item_size` for existing consumers; require agreement if both are present. Reconcile each board's membership against that count. |
 | [concept = ths_index](https://tushare.pro/document/2?doc_id=259), [concept_detail = ths_member](https://tushare.pro/document/2?doc_id=261), [ths_daily](https://tushare.pro/document/2?doc_id=260) | Latest-only A-share concept directory (one request, reject a possible 5000-row truncation) and one membership snapshot by board and requested end date (6000 per page). Do **not** project that membership into history. Dated bars (3000) include other index types; updates around 19:20 and 21:00. |
-| [dc_index](https://tushare.pro/document/2?doc_id=362), [dc_daily](https://tushare.pro/document/2?doc_id=382), [dc_member](https://tushare.pro/document/2?doc_id=363) | Request `idx_type=概念板块` for directory and quotes. Caps 5000/2000/8000. Quotes from 2020, members from 20241220. Require at least one member for each dated concept. No independent constituent total; this does not prove completeness. |
 | [tdx_index](https://tushare.pro/document/2?doc_id=376), [tdx_daily](https://tushare.pro/document/2?doc_id=378), [tdx_member](https://tushare.pro/document/2?doc_id=377) | Caps 1000/3000/3000. Concept directory, all-board quotes (no documented type filter), dated concept members from 20250328. Check against `idx_count`. Use the same day's directory for any concept-only view of quotes. |
-| [ths_hot](https://tushare.pro/document/2?doc_id=320), [dc_hot](https://tushare.pro/document/2?doc_id=321) | Latest daily snapshot only (`is_new=Y`, 2000 rows, around 22:30). THS concept ranking; DC **A-share** popularity and rising lists, not concept ranks. Keep both via the additional `request_hot_type` key. Preserve provider time if present; not intraday history. |
+| [ths_hot](https://tushare.pro/document/2?doc_id=320) | THS concept ranking. Daily requests use `is_new=Y` (limit 2000, documented update around 22:30), not a guarantee of a single time. See the separate time-aware research contract below. |
 | [limit_list_d](https://tushare.pro/document/2?doc_id=298), [limit_list_ths](https://tushare.pro/document/2?doc_id=355) | From 2020 and 20231101; caps 2500/4000. Stock events, not board constituents or executable limits. Separate U/D/Z by `limit` (ST excluded by provider), and five THS pools by `limit_type` including the documented spelling `连扳池`. THS specifies personal study/research only. |
 
 **Ingestion contract.** Use a bounded `init` (both dates) to opt in to each new
@@ -560,22 +577,17 @@ no provider-side truncation. Dated membership requests use the same session's
 directory (fetched separately on ordinary init/update). No automatic fallback
 to the THS snapshot.
 
-The provider rejected `dc_member` with offset 102000 on the 20261225 query.
 Never request a board page with offset above 100000, and do not treat an
-offset error as a transient failure or a terminal page. For DC, request
-`trade_date` plus one `ts_code` per dated concept, restarting pagination at
-zero and verifying the returned code. Budget at least one member request
-per concept per session, not a single request per session. TS/TDX use
-the same split when the directory counts would leave no room for a final
+offset error as a transient failure or a terminal page. TS/TDX split member
+queries by dated concept (`trade_date` plus one `ts_code`, starting at offset
+zero) when the directory counts would leave no room for a final
 short page. The mixed TDX feed can exceed that estimate. If its last allowed
 page is full, discard the entire mixed slice and restart each concept at
 offset zero, then reconcile against each dated `idx_count`. Do not try the
 next illegal offset, reuse partial pages, or retry validation/transport errors
 as a different scope. For mixed TDX daily responses retain only dated concept keys.
 A split request still has to pass every per-page, per-board and whole-day
-check before storage. If the directory and quotes already succeeded,
-repeat only `init --dataset dc_member` with the original dates and storage
-root, then run `gaps` and `validate`. Do not append individual pages.
+check before storage. Do not append individual pages.
 
 Only THS all-index daily bars also accept six-digit 700-series codes with
 a B or R before the .TI suffix. The date-scoped feed and single-code
@@ -593,8 +605,7 @@ assumed available at 19:30. Before research use, freeze actual availability and
 revisions separately. Do not treat provider board changes as stock returns.
 
 **Isolated operator pilot** (only after permission; one completed day, no real
-data calls in the offline test suite). Most feeds specify 6000 points, DC hot
-and THS limit pools have higher requirements; check the individual pages.
+data calls in the offline test suite). Check each feed's permission requirements.
 Use a new root and avoid production hours. The storage override does not
 redirect the configured production lock or quality logs.
 
@@ -637,8 +648,8 @@ mkdir -p "$root/logs"
 log=$(mktemp "$root/logs/segment-20261221-20261225.XXXXXX")
 args=(.venv/bin/ashare-quant --config config/default.yaml data --storage-root "$root" board-backfill
       --start-date 20261221 --end-date 20261225)
-for name in ts_index ts_daily ts_member dc_index dc_daily dc_member \
-            tdx_index tdx_daily tdx_member ths_daily ths_hot dc_hot limit_list_ths limit_list_d; do
+for name in ts_index ts_daily ts_member tdx_index tdx_daily tdx_member \
+            ths_daily ths_hot limit_list_ths limit_list_d; do
     args+=(--dataset "$name")
 done
 git rev-parse HEAD | tee "$log"
@@ -658,7 +669,7 @@ done
 
 - One to seven calendar days, explicit datasets, at least one open session.
   Repeated invocations release the production lock between segments. Do not
-  start before a feed's inception. Select subsets to bound cost. TS/DC/TDX
+  start before a feed's inception. Select subsets to bound cost. TS/TDX
   daily bars and membership automatically include the corresponding directory.
 - Without `--execute`, verify local evidence only. With it, fill calendar
   coverage if needed. Each validated dataset/day is staged and renamed into
@@ -679,6 +690,151 @@ done
 - This validates storage and observed coverage, **not** absence of vendor
   cross-section gaps or continuity of every price. See the
   [THS comparison and limitations](tushare_research_roadmap.md#ths-20261225).
+
+#### Isolating dated board quote and ranking gaps
+
+Strict mode remains the default. For isolated history only, add
+`--quarantine-quote-gaps` to **both** the execute and verification commands.
+An otherwise valid, terminal, nonempty quotation response that is a strict
+subset of its same-day directory (`ts_daily`, `tdx_daily`) can be
+isolated. This is not a rule about when new boards start trading. Do not
+impute prices, reduce the denominator to yesterday's list or infer a fixed
+one-session lag. Existing TDX mixed-feed handling is unchanged. Unclassified
+discrepancies, malformed pages, pagination errors, failed requests, missing
+dependencies or damaged files still stop the segment.
+
+**Eastmoney archive verification only (no execution).** For `dc_daily`, use
+`--quarantine-quote-gaps` for historical subsets and
+`--quarantine-directory-conflicts` to verify nonempty overlapping sets with
+out-of-directory codes. `board_directory_conflict_v1` records both
+`missing_codes` and `extra_codes` even when row counts coincide. This is
+neither a verified subset nor a reason to extend an earlier directory. Do
+not trim rows or look up a later universe. Disjoint sets remain a hard error.
+
+Use `--quarantine-ranking-gaps` to verify a historical
+`dc_hot` day with exactly one missing leaderboard. Both captured queries must
+return structurally valid, terminal responses. A lone nonempty ranking cannot
+stand in for the other. The
+`board_ranking_gap_v1` manifest binds both sets of requests and response
+bytes, reports `expected` and `received` in rankings, and separately lists
+`observed_rows` and `missing_rankings`. Verification reconstructs both lists
+from the captured responses. No directory applies to this dataset.
+
+For **two empty dc_hot lists**, archive verification requires one successful raw
+response per distinct request (same date, market, latest flag and page size;
+offset zero, popularity then rising). Both must have distinct nonempty request
+IDs, matching field lists including the ranking keys and `rank_time`, empty
+items, integer `count=0` and explicit `has_more=false`. Missing bytes, malformed
+responses or indeterminate termination stop the segment. The separate
+`board_ranking_empty_v1` receipt remains `INCOMPLETE` (expected 2, received 0,
+both names missing). It is evidence of two empty replies, not evidence of a
+market holiday or a valid zero-row observation. Neither a regular checkpoint
+nor a partition entry is created. Strict mode still rejects this day.
+
+**Active weekly driver.** The light group enables quote and ranking gap isolation.
+The ranking option isolates duplicate `ths_hot` keys **only within the first and
+terminal short page of a ranking query**.
+`board_ranking_duplicate_v1` preserves every observation, duplicate codes,
+distinct count and original row count. It never picks one rank. Duplicates
+on a full page or across pages still fail as possible pagination errors.
+
+- The whole affected dataset/day is excluded from both the normal checkpoint
+  and monthly partition. Other valid days can be merged. The receipt reports
+  only completed sessions in each dataset's counts. Exit **4** with
+  `segment_validation=PARTIAL` is not success; `quarantined` gives dates,
+  capture identities and either missing codes/rankings or duplicate keys.
+- `_quarantine/<dataset>/<day>/<capture_id>/` contains byte-exact successful
+  JSON response bodies, including any terminal empty page, and a
+  manifest. For quotes, `board_quote_gap_v1` binds requests, byte hashes and the
+  directory checkpoint SHA256. The manifest digest names the capture.
+  Verification replays all pages offline and recomputes missing codes.
+  This is diagnostic evidence, not a normal slice or a signed vendor archive.
+- With the flag, rerunning a segment reuses a verified quarantine without
+  querying that day again. To reassess a specific date after an upstream
+  correction, separately authorize a strict single-day `board-backfill
+  --execute` without the flag. Require normal read-back verification. A
+  complete validated checkpoint takes precedence; old captures remain intact.
+  Do not use ordinary `init`, `update` or gap repair on this dedicated root.
+
+For serial weekly segments use the following **verification-only** example
+from the project root. The driver uses `config/default.yaml`, plans the
+calendar newest week first and does not start another group. The groups are
+`light` (eight feeds), `tdx_member` and `ts_member` (each includes its directory).
+
+```bash
+.venv/bin/python -u scripts/data_checks/board_history.py \
+  --storage-root .local/board-history-v1 --group light \
+  --start-date 20261214 --end-date 20261229
+```
+
+Only with operator authorization add `--execute` and use tmux and persistent
+logs. The default opening window is 21:00–09:59 Shanghai time. A separately
+authorized `--daytime-date YYYYMMDD` limits starts to that date before 17:30
+and to `light` only. The cutoff stops new segments, not an in-progress write.
+Exit 3 on a pause or lock conflict is not completion. Resume from the
+unprocessed week's end, then check the entire original range. The driver
+only advances past exit 4 after a separate process reproduces the same
+captures and the exact missing dataset/date pairs match the stored gaps
+against both calendars. It retains exit 4 for any unresolved day in the
+requested range even if final structural validation succeeds. A failed
+validation or any other error must be investigated before resuming.
+
+#### Ranking time and research sections
+
+The daily store, old checkpoints and quarantines remain unchanged.
+Neither raw rankings nor the research view are enabled in the feature
+registry. Declaring a ranking source disables its transforms too. Direct
+feature builds reject ranking input tables.
+
+Use [board_rankings.py](../src/ashare_quant/data/board_rankings.py) for
+independent THS research. The following **archive audit** reads old DC
+observations only; it does not enable new capture or research sections.
+It uses a hypothetical Shanghai
+19:30 cutoff (not an inferred historical signal time):
+
+```bash
+.venv/bin/python -B - <<'PY'
+from datetime import datetime
+from pathlib import Path
+from ashare_quant.config import load_settings
+from ashare_quant.data.board_rankings import historical_rankings
+from ashare_quant.orchestration.lock import production_snapshot
+
+with production_snapshot(load_settings("config/default.yaml").paths.runs):
+    for study in historical_rankings(
+        Path(".local/board-history-v1"), "dc_hot", "20251215",
+        cutoff=datetime.fromisoformat("2025-12-15T19:30:00+08:00"), depth=100,
+    ):
+        print(study.identity, len(study.observations), len(study.section))
+PY
+```
+
+- Historical replay checks the slice or calls the quarantine validator
+  before projecting **every** available raw observation. Unrequested and
+  empty rankings are distinct. Old evidence has no contemporary receipt:
+  `section` is empty even if some `rank_time` values appear early enough.
+- Future opt-in `capture_ranking(settings, output, dataset, day, kind, ...)` for `ths_hot` only
+  requires separately authorized networking and an isolated research root.
+  Before contacting the provider it rejects redirected output and any overlap
+  with raw data, Parquet, processed data, model, run or Paper directories.
+  It uses project HTTPS, `is_new=N`, one kind per capture, at most eight
+  pages. The `board_ranking_observations_v1` manifest pins query parameters,
+  response hashes and the local timestamp after the entire response. This
+  timestamp bounds actual availability, not first publication. Trust the
+  collection clock and retain the original manifest hash separately; hashing
+  does not authenticate a fabricated receipt. Do not recapture old dates
+  to claim historic availability.
+- Offline `research_section(path, manifest_sha256, cutoff=..., depth=...)`
+  replays a single pinned capture. The `board_ranking_section_v1` view
+  binds the parent, market, kind, trade date, explicit cutoff and predeclared
+  depth. Raw identity includes the page hash and zero-based row position.
+  Keep every rank and time, including conflicts. The latest eligible **whole**
+  time slice must have unique codes, ranks exactly 1..depth, a same-day
+  provider timestamp and a verified receipt no later than the cutoff.
+  Missing clocks, next-day values, conflicting clocks and incomplete groups
+  cannot contribute. No last-row-per-stock merge or next-day reassignment.
+  A valid list is not proof that another list was requested. Neither depth
+  nor cutoff may be selected after inspecting outcomes.
 
 **THS snapshots.** Use `--refresh-snapshots` with both names and an explicit
 `--end-date` for a completed session. The directory is current, not as-of.
@@ -746,8 +902,8 @@ provider. Recover by refreshing both datasets after the source is corrected.
 
 ### Research observations
 
-The [Tushare roadmap](tushare_research_roadmap.md) identifies 26 additional
-points-based sources. These are **explicit research downloads**, not new
+The [Tushare roadmap](tushare_research_roadmap.md) identifies 25 active
+points-based research sources. These are **explicit research downloads**, not new
 Universe, training, Paper, accounting or production inputs. Use an isolated
 root. Neither the default eight datasets nor the research snapshot dependency
 contract changed. Unlike the dated board feeds, these sources are skipped by
@@ -781,7 +937,6 @@ retry and pacing policy. No credential or remote error text is a CLI parameter.
 | [sw_daily](https://tushare.pro/document/2?doc_id=327) | `trade_date` | SW index (.SI) bars; not a point-in-time industry assignment. |
 | [margin_coll](https://tushare.pro/document/2?doc_id=541) | `trade_date` | one security via `--source-code`, not the market aggregate. Use the named endpoint, not the alternative name in the example. |
 | [moneyflow_cnt_ths](https://tushare.pro/document/2?doc_id=371) | `trade_date` | concept (.TI), native net flow in **100 million CNY** |
-| [moneyflow_ind_dc](https://tushare.pro/document/2?doc_id=344) | `trade_date` | (.DC) by content type and code, native net flow in **CNY**; industry, concept and region remain separate |
 | [limit_step](https://tushare.pro/document/2?doc_id=356) | `trade_date` from 20231113 | original positive streak count; not a limit price, fill or trading eligibility |
 
 **Window and updates.** Use both dates for init. Except snapshots and

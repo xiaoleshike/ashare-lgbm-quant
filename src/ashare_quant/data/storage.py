@@ -23,6 +23,7 @@ from ashare_quant.data.share_float_observations import (
     merge_observations,
     prepare_observations,
 )
+from ashare_quant.data.source_policy import require_active_datasets
 
 type DataFrame = pd.DataFrame
 LOGGER = logging.getLogger(__name__)
@@ -57,6 +58,7 @@ class ParquetDataStore:
     def write(self, spec: DatasetSpec, frame: DataFrame) -> int:
         """Idempotently merge and write a frame into its partition files."""
 
+        require_active_datasets((spec.name,))
         if frame.empty:
             return 0
         if spec.fetch_mode == "paged_options":

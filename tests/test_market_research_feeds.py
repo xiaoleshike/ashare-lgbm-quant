@@ -73,7 +73,9 @@ def scope(name):
 
 
 @pytest.mark.parametrize("name", ROWS)
-def test_market_cli_https_replay_and_validator(setup, name, monkeypatch):
+def test_market_cli_https_replay_and_validator(setup, name, monkeypatch, request):
+    if name == "moneyflow_ind_dc":
+        request.getfixturevalue("legacy_eastmoney")
     _, _, store, settings = setup
     day, code = scope(name)
     calls = []
@@ -132,7 +134,9 @@ def test_market_cli_https_replay_and_validator(setup, name, monkeypatch):
         ("index_dailybasic", {"ts_code": "000001.TI"}),
     ],
 )
-def test_reject_bad_market_evidence(setup, name, change):
+def test_reject_bad_market_evidence(setup, name, change, request):
+    if name == "moneyflow_ind_dc":
+        request.getfixturevalue("legacy_eastmoney")
     svc, provider, store, _ = setup
     day, code = scope(name)
     provider.pages = [pd.DataFrame([ROWS[name] | change])]
@@ -196,7 +200,7 @@ def test_collateral_requires_one_scoped_security(setup):
     assert len(p.calls) == 1
 
 
-def test_industry_flow_categories_revisions_and_overlap(setup, monkeypatch):
+def test_industry_flow_categories_revisions_and_overlap(setup, monkeypatch, legacy_eastmoney):
     svc, p, store, _ = setup
     name = "moneyflow_ind_dc"
     spec = get_dataset_spec(name)
@@ -214,6 +218,7 @@ def test_industry_flow_categories_revisions_and_overlap(setup, monkeypatch):
     svc.update((name,), DAY)
     data = store.read_dataset(spec)
     assert data.source_version.nunique() == 2 and len(data) == 6
+    legacy_eastmoney()
     monkeypatch.setattr("ashare_quant.data.bounded_scan.BATCH_ROWS", 1)
     assert DataValidator(store).validate_dataset(spec).ok
     path = next(store.dataset_dir(spec).rglob("*.parquet"))

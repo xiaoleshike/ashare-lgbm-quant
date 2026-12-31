@@ -24,8 +24,17 @@ from ashare_quant.cli.economic_events import add_economic_parsers, run_economic_
 from ashare_quant.cli.economic_review import COMMANDS as ECONOMIC_REVIEW_COMMANDS
 from ashare_quant.cli.economic_review import add_review_parsers, run_review_command
 from ashare_quant.config import AppSettings, load_settings
-from ashare_quant.data.board_backfill import BOARD_DATASETS, backfill_boards
-from ashare_quant.data.datasets import ALL_DATASETS, DEFAULT_DATASETS, get_dataset_spec
+from ashare_quant.data.board_backfill import (
+    BOARD_DATASETS,
+    PartialBoardSegmentError,
+    backfill_boards,
+)
+from ashare_quant.data.datasets import (
+    ALL_DATASETS,
+    DATASET_SPECS,
+    DEFAULT_DATASETS,
+    get_dataset_spec,
+)
 from ashare_quant.data.exceptions import DataIngestionError, DataValidationError
 from ashare_quant.data.ingestion import DataIngestionService, GapReport, build_store
 from ashare_quant.data.quality_logging import append_quality_event, append_validation_results
@@ -70,6 +79,7 @@ from ashare_quant.data.security_lifecycle_transition_closure import (
 )
 from ashare_quant.data.security_lifecycle_triage import SecurityLifecycleTriageService
 from ashare_quant.data.security_listing_metadata import SecurityListingMetadataResolver
+from ashare_quant.data.source_policy import RETIRED_DATASETS, require_active_datasets
 from ashare_quant.data.tushare_client import TushareClient, TushareClientConfig
 from ashare_quant.data.validation import DataValidator, ValidationResult
 from ashare_quant.diagnostics import FeatureDiagnosticPipeline
@@ -242,10 +252,31 @@ def add_data_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     backfill = data_subparsers.add_parser(
         "board-backfill", help="Verify or resume an isolated 1..7 calendar day board segment."
     )
-    backfill.add_argument("--dataset", action="append", choices=BOARD_DATASETS, required=True)
+    backfill.add_argument(
+        "--dataset",
+        action="append",
+        choices=BOARD_DATASETS,
+        required=True,
+        help="Retired boards support offline verification only.",
+    )
     backfill.add_argument("--start-date", required=True)
     backfill.add_argument("--end-date", required=True)
     backfill.add_argument("--execute", action="store_true", help="Allow downloads and writes.")
+    backfill.add_argument(
+        "--quarantine-quote-gaps",
+        action="store_true",
+        help="Isolate incomplete quote subsets, verify other days and exit 4 on PARTIAL.",
+    )
+    backfill.add_argument(
+        "--quarantine-ranking-gaps",
+        action="store_true",
+        help="Isolate ranking duplicates or verify historical gaps; exit 4 on PARTIAL.",
+    )
+    backfill.add_argument(
+        "--quarantine-directory-conflicts",
+        action="store_true",
+        help="Verify historical dc_daily directory conflicts offline; exit 4 on PARTIAL.",
+    )
 
     init_parser = data_subparsers.add_parser("init", help="Run full historical data download.")
     add_dataset_args(init_parser)
@@ -1419,13 +1450,13 @@ def add_dataset_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--dataset",
         action="append",
-        choices=ALL_DATASETS,
-        help="Dataset to process. Repeat to select multiple datasets.",
+        choices=tuple(DATASET_SPECS),
+        help="Repeat for multiple datasets. Offline only: " + ", ".join(sorted(RETIRED_DATASETS)),
     )
     parser.add_argument(
         "--all-datasets",
         action="store_true",
-        help="Process every configured dataset, including extended optional datasets.",
+        help="Process all active datasets, including extended optional datasets.",
     )
 
 
@@ -1468,6 +1499,14 @@ def selected_datasets(args: argparse.Namespace) -> tuple[str, ...]:
 def run_data_command(args: argparse.Namespace) -> int:
     """Run one data subcommand."""
 
+    if args.data_command in {"init", "update"} or (
+        args.data_command == "board-backfill" and args.execute
+    ):
+        try:
+            require_active_datasets(args.dataset or ())
+        except DataValidationError as error:
+            print(f"data ingestion failed: {error}", file=sys.stderr)
+            return 2
     settings = load_settings(args.config)
     configure_logging(settings.logging.level, settings.logging.json_logs)
     if args.data_command in {"init", "update", "board-backfill"}:
@@ -1549,7 +1588,22 @@ def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
                 args.start_date,
                 args.end_date,
                 execute=args.execute,
+                quarantine_quote_gaps=args.quarantine_quote_gaps,
+                quarantine_ranking_gaps=args.quarantine_ranking_gaps,
+                quarantine_directory_conflicts=args.quarantine_directory_conflicts,
             )
+        except PartialBoardSegmentError as partial:
+            print(
+                json.dumps(
+                    {
+                        "segment_validation": "PARTIAL",
+                        "datasets": partial.datasets,
+                        "quarantined": partial.gaps,
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 4
         except (DataIngestionError, OSError, ValueError, KeyError) as error:
             print(f"board backfill failed: {error}", file=sys.stderr)
             return 2
@@ -2007,6 +2061,7 @@ def _run_data_command(args: argparse.Namespace, settings: AppSettings) -> int:
                 f"max_date={status.max_date} "
                 f"snapshot_updated_at={status.snapshot_updated_at} "
                 f"snapshot_age_days={status.snapshot_age_days}"
+                + (" retired=true" if status.name in RETIRED_DATASETS else "")
             )
         return 0
 

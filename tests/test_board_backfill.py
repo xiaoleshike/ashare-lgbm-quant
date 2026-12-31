@@ -1,7 +1,12 @@
 """A bounded backfill can resume from checked days, not from a maximum date."""
 
+import json
+from datetime import datetime
+from types import SimpleNamespace
+
 import pandas as pd
 import pytest
+from scripts.data_checks import board_history
 
 from ashare_quant import cli
 from ashare_quant.config import load_settings
@@ -131,15 +136,22 @@ def test_resume_after_interruption_and_read_back(tmp_path):
     assert not client.calls
 
 
-def test_checkpoint_damage_never_triggers_refetch(tmp_path):
+@pytest.mark.parametrize("member", ["dc_member", "ts_member"])
+def test_checkpoint_damage_never_triggers_refetch(tmp_path, member, request):
+    archived = member == "dc_member"
+    if archived:
+        restore = request.getfixturevalue("legacy_eastmoney")
     svc, client, _ = service(tmp_path)
-    backfill_boards(svc, ("dc_member",), FIRST, FIRST, execute=True)
-    assert sum(e == "dc_index" for e, _ in client.calls) == 1
-    path = tmp_path / ".board-checkpoints" / "dc_member" / FIRST / "slice.parquet"
+    backfill_boards(svc, (member,), FIRST, FIRST, execute=True)
+    assert sum(e == member.replace("_member", "_index") for e, _ in client.calls) == 1
+    if archived:
+        restore()
+    assert backfill_boards(svc, (member,), FIRST, FIRST)[member]["fetched"] == 0
+    path = tmp_path / ".board-checkpoints" / member / FIRST / "slice.parquet"
     path.write_bytes(b"broken")
     client.calls.clear()
     with pytest.raises(DataValidationError, match="checkpoint"):
-        backfill_boards(svc, ("dc_member",), FIRST, FIRST, execute=True)
+        backfill_boards(svc, (member,), FIRST, FIRST, execute=not archived)
     assert not client.calls
 
 
@@ -160,3 +172,87 @@ def test_missing_day_not_marked_complete(tmp_path):
         backfill_boards(svc, ("ths_daily",), FIRST, FIRST, execute=True)
     assert not store.status(get_dataset_spec("ths_daily")).exists
     assert not (tmp_path / ".board-checkpoints" / "ths_daily" / FIRST).exists()
+
+
+@pytest.mark.parametrize("case", ["partial", "unreported", "hard", "changed", "daytime"])
+def test_history_driver_only_advances_past_reconciled_gaps(tmp_path, monkeypatch, case):
+    cfg = load_settings("config/default.yaml")
+    cfg.paths.runs = tmp_path / "runs"
+    cfg.paths.parquet_store = tmp_path / "raw"
+    with production_lock(configured_production_lock_path(cfg.paths.runs)):
+        pass
+    raw, _, _ = service(cfg.paths.parquet_store)
+    raw.init(("trade_cal",), FIRST, NEXT)
+    local, _, store = service(tmp_path / "isolated")
+    local.init(("ts_index",), FIRST, NEXT)
+    local.init(("ts_daily",), FIRST, FIRST)
+    monkeypatch.setattr(board_history, "load_settings", lambda _: cfg)
+    monkeypatch.setitem(board_history.GROUPS, "light", ("ts_index", "ts_daily"))
+    now = datetime.fromisoformat("2026-01-01T10:00" if case == "daytime" else "2026-01-01T22:00")
+    monkeypatch.setattr(board_history, "datetime", SimpleNamespace(now=lambda zone: now))
+    calls = []
+
+    def invoke(cmd, **kwargs):
+        calls.append(cmd)
+        if case == "hard":
+            return SimpleNamespace(returncode=2, stdout="")
+        if "validate" in cmd:
+            return SimpleNamespace(returncode=0, stdout="")
+        partial = NEXT in cmd and case != "unreported"
+        report = {
+            "segment_validation": "PARTIAL" if partial else "PASS",
+            "datasets": {
+                "ts_index": {"sessions": 1, "fetched": 0},
+                "ts_daily": {"sessions": int(not partial), "fetched": 0},
+            },
+        }
+        if partial:
+            report["quarantined"] = [
+                {
+                    "dataset": "ts_daily",
+                    "trade_date": NEXT,
+                    "capture_id": "other" if case == "changed" and "--execute" not in cmd else "id",
+                }
+            ]
+        return SimpleNamespace(returncode=4 if partial else 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(board_history.subprocess, "run", invoke)
+    args = SimpleNamespace(
+        start_date=FIRST,
+        end_date=NEXT,
+        storage_root=store.root,
+        group="light",
+        execute=True,
+        daytime_date=None,
+    )
+    if case == "daytime":
+        assert board_history.run(args) == 3 and not calls
+    elif case == "hard":
+        with pytest.raises(SystemExit, match="2"):
+            board_history.run(args)
+        assert len(calls) == 1
+    elif case in {"changed", "unreported"}:
+        with pytest.raises(DataValidationError):
+            board_history.run(args)
+        assert len(calls) == 2
+    else:
+        assert board_history.run(args) == 4
+        assert len(calls) == 5
+        assert [cmd[cmd.index("--start-date") + 1] for cmd in calls[:-1]] == [
+            NEXT,
+            NEXT,
+            FIRST,
+            FIRST,
+        ]
+        assert "validate" in calls[-1]
+
+
+def test_board_history_daytime_scope():
+    early = datetime.fromisoformat("2026-01-01T17:29:59+08:00")
+    assert board_history.may_start(early, "light", "20260101")
+    assert not board_history.may_start(early, "light", None)
+    assert not board_history.may_start(early, "ts_member", "20260101")
+    assert not board_history.may_start(early, "light", "20251231")
+    assert not board_history.may_start(early.replace(minute=30), "light", "20260101")
+    assert not board_history.may_start(early.replace(hour=21), "light", "20260101")
+    assert board_history.may_start(early.replace(hour=21), "light", None)

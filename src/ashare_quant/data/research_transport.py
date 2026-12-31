@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import pandas as pd
 import requests
@@ -12,10 +14,27 @@ from pydantic import SecretStr
 
 from ashare_quant.data import research_feeds
 from ashare_quant.data.exceptions import DataValidationError, TushareRequestError, TushareTokenError
+from ashare_quant.data.source_policy import require_active_datasets
 from ashare_quant.data.tushare_client import TushareClient
 
 _URL = "https://api.tushare.pro"
 _MAX_BYTES = 8 * 1024 * 1024
+
+type QuotePage = tuple[dict[str, str | int], bytes]
+_quote_pages: ContextVar[tuple[str, list[QuotePage]] | None] = ContextVar(
+    "quote_pages", default=None
+)
+
+
+@contextmanager
+def capture_quote_pages(endpoint: str) -> Iterator[list[QuotePage]]:
+    """Retain successful pages for one isolated quote call, never the request envelope."""
+    pages: list[QuotePage] = []
+    handle = _quote_pages.set((endpoint, pages))
+    try:
+        yield pages
+    finally:
+        _quote_pages.reset(handle)
 
 
 def _check_params(name: str, params: dict[str, str | int]) -> None:
@@ -116,7 +135,7 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _read(response: requests.Response) -> object:
+def _read(response: requests.Response) -> bytes:
     if response.status_code == 429:
         raise TushareRequestError("rate limit")
     if response.status_code in (401, 403):
@@ -137,7 +156,15 @@ def _read(response: requests.Response) -> object:
         body.extend(chunk)
     if length is not None and len(body) != int(length):
         raise TushareRequestError("inconsistent research response length")
-    return json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object)
+    return bytes(body)
+
+
+def decode_response(raw: bytes, *, preserve_scalars: bool = False) -> pd.DataFrame:
+    """Apply the same size, JSON, envelope and table checks to live and frozen pages."""
+    if len(raw) > _MAX_BYTES:
+        raise TushareRequestError("research response too large")
+    payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+    return _frame(payload, preserve_scalars=preserve_scalars)
 
 
 def _post(
@@ -156,7 +183,22 @@ def _post(
                 timeout=(5, 30),
                 stream=True,
             ) as response:
-                return _frame(_read(response), preserve_scalars=preserve_scalars)
+                raw = _read(response)
+                frame = decode_response(raw, preserve_scalars=preserve_scalars)
+                capture = _quote_pages.get()
+                if capture is not None:
+                    endpoint, pages = capture
+                    params, token = body["params"], body["token"]
+                    if (
+                        body["api_name"] != endpoint
+                        or body["fields"] != ""
+                        or not isinstance(params, dict)
+                        or not isinstance(token, str)
+                        or token.encode() in raw
+                    ):
+                        raise TushareRequestError("unsafe board capture")
+                    pages.append((params.copy(), raw))
+                return frame
     except TushareRequestError:
         raise
     except Exception:
@@ -208,6 +250,7 @@ class BoardBackfillTransport:
             raise AttributeError("unsupported board endpoint")
 
         def query(**params: str | int) -> pd.DataFrame:
+            require_active_datasets((name,))
             fields = params.pop("fields", "")
             if fields != ",".join(spec.fields):
                 raise TushareRequestError("invalid board fields")
@@ -250,6 +293,7 @@ class ResearchTransport:
         fields = research_feeds.FEEDS[name].fields
 
         def query(**params: str | int) -> pd.DataFrame:
+            require_active_datasets((name,))
             if params.pop("fields", fields) != fields:
                 raise TushareRequestError("invalid parameter: research fields")
             _check_params(name, params)

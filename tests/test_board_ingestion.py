@@ -31,15 +31,11 @@ FEEDS = (
     "ts_index",
     "ts_daily",
     "ts_member",
-    "dc_index",
-    "dc_daily",
-    "dc_member",
     "tdx_index",
     "tdx_daily",
     "tdx_member",
     "ths_daily",
     "ths_hot",
-    "dc_hot",
     "limit_list_d",
     "limit_list_ths",
 )
@@ -114,11 +110,15 @@ def test_board_cli_seed_gate_and_core_isolation(tmp_path):
     assert not client.calls
 
 
-def test_board_day_end_to_end(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_board_day_end_to_end(tmp_path, legacy, request):
+    if legacy:
+        request.getfixturevalue("legacy_eastmoney")
     svc, client, store = service(tmp_path)
-    svc.init(FEEDS, FIRST, FIRST)
+    feeds = FEEDS + ("dc_index", "dc_daily", "dc_member", "dc_hot") if legacy else FEEDS
+    svc.init(feeds, FIRST, FIRST)
     client.calls.clear()
-    svc.update(FEEDS, NEXT, repair_gaps=True)
+    svc.update(feeds, NEXT, repair_gaps=True)
     assert {p["trade_date"] for e, p in client.calls if e != "trade_cal"} == {FIRST, NEXT}
     assert [p["offset"] for e, p in client.calls if e == "ts_member"] == [0, 2, 0, 2]
     assert all(
@@ -128,7 +128,7 @@ def test_board_day_end_to_end(tmp_path):
     )
     assert all(p["is_new"] == "Y" for e, p in client.calls if e.endswith("_hot"))
     assert all(p["market"] == "概念板块" for e, p in client.calls if e == "ths_hot")
-    for name in FEEDS:
+    for name in feeds:
         spec = get_dataset_spec(name)
         frame = store.read_dataset(spec)
         count = {"limit_list_d": 3, "limit_list_ths": 5, "dc_hot": 2}.get(
@@ -139,12 +139,15 @@ def test_board_day_end_to_end(tmp_path):
         assert DataValidator(store).validate_dataset(spec).ok
         if name.endswith("_member"):
             assert set(frame.ts_code) == {CODES[name.split("_")[0]]}
-    assert set(store.read_dataset(get_dataset_spec("dc_hot")).request_hot_type) == {
-        "人气榜",
-        "飙升榜",
-    }
+    if legacy:
+        assert set(store.read_dataset(get_dataset_spec("dc_hot")).request_hot_type) == {
+            "人气榜",
+            "飙升榜",
+        }
+    else:
+        assert not any(e.startswith("dc_") for e, _ in client.calls)
     assert set(store.read_dataset(get_dataset_spec("limit_list_d")).limit) == {"U", "D", "Z"}
-    assert not any(g.has_gaps or g.skipped for g in svc.scan_gaps(FEEDS, FIRST, NEXT))
+    assert not any(g.has_gaps or g.skipped for g in svc.scan_gaps(feeds, FIRST, NEXT))
 
 
 def test_ths_daily_suffixes_remain_distinct_across_pages_and_replay(tmp_path):
@@ -620,7 +623,9 @@ def test_cli_incremental_uses_real_store_and_offline_client(tmp_path, monkeypatc
         ("dc_hot", {"rank": 0}, "invalid rank"),
     ],
 )
-def test_unexpected_slice_cannot_be_published(tmp_path, endpoint, mutate, message):
+def test_unexpected_slice_cannot_be_published(tmp_path, endpoint, mutate, message, request):
+    if endpoint.startswith("dc_"):
+        request.getfixturevalue("legacy_eastmoney")
     svc, client, store = service(tmp_path)
     client.override = lambda e, p, rows: (
         [dict(row, **mutate) for row in rows] if e == endpoint else rows
@@ -693,7 +698,9 @@ def test_inception_and_missing_calendar(tmp_path):
 
 
 @pytest.mark.parametrize("feed", ["ts_member", "tdx_member", "dc_member"])
-def test_daily_member_directory_not_current_ths(tmp_path, feed):
+def test_daily_member_directory_not_current_ths(tmp_path, feed, request):
+    if feed == "dc_member":
+        request.getfixturevalue("legacy_eastmoney")
     svc, client, store = service(tmp_path)
 
     def omit(endpoint, p, rows):
@@ -711,7 +718,9 @@ def test_daily_member_directory_not_current_ths(tmp_path, feed):
 
 
 @pytest.mark.parametrize("feed", ["dc_member", "ts_member"])
-def test_member_slices_keep_full_day_below_offset_ceiling(tmp_path, monkeypatch, feed):
+def test_member_slices_keep_full_day_below_offset_ceiling(tmp_path, monkeypatch, feed, request):
+    if feed == "dc_member":
+        request.getfixturevalue("legacy_eastmoney")
     svc, client, store = service(tmp_path)
     monkeypatch.setattr("ashare_quant.data.board_feeds.MAX_OFFSET", 2)
     prefix = feed.split("_")[0]
@@ -749,6 +758,7 @@ def test_member_slices_keep_full_day_below_offset_ceiling(tmp_path, monkeypatch,
 @pytest.mark.parametrize(
     "fault", ["missing", "wrong_board", "schema", "overlap", "timeout", "no_page"]
 )
+@pytest.mark.usefixtures("legacy_eastmoney")
 def test_dc_scoped_failure_cannot_replace_previous_day(tmp_path, fault):
     svc, client, store = service(tmp_path)
     spec = get_dataset_spec("dc_member")
@@ -825,6 +835,7 @@ def test_tdx_mixed_page_ceiling_restarts_only_on_exhaustion(tmp_path, monkeypatc
     assert calls[2:] == [(CODES["tdx"], offset) for offset in rest[fault]]
 
 
+@pytest.mark.usefixtures("legacy_eastmoney")
 def test_dc_single_board_never_sends_offset_over_limit(tmp_path, monkeypatch):
     svc, client, store = service(tmp_path)
     monkeypatch.setattr("ashare_quant.data.board_feeds.MAX_OFFSET", 0)
@@ -834,6 +845,7 @@ def test_dc_single_board_never_sends_offset_over_limit(tmp_path, monkeypatch):
     assert not store.status(get_dataset_spec("dc_member")).exists
 
 
+@pytest.mark.usefixtures("legacy_eastmoney")
 def test_dc_large_day_is_stored_once_without_global_offset(tmp_path):
     svc, client, store = service(tmp_path)
     svc._settings.data.tushare_page_size = 6000
@@ -901,6 +913,7 @@ def test_overlapping_update_omitting_prior_key_preserves_partition(tmp_path):
     assert store.read_dataset(spec).close.tolist() == [102.5, 102.5]
 
 
+@pytest.mark.usefixtures("legacy_eastmoney")
 def test_no_partial_hot_lists_or_unverified_permissions(tmp_path):
     svc, client, store = service(tmp_path)
 

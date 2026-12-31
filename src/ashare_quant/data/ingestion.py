@@ -28,6 +28,7 @@ from ashare_quant.data.exceptions import (
     TushareRequestError,
 )
 from ashare_quant.data.share_float_observations import capture_observations, merge_observations
+from ashare_quant.data.source_policy import require_active_datasets
 from ashare_quant.data.storage import DatasetStatus, ParquetDataStore
 from ashare_quant.data.ths_quarantine import quarantine_members
 from ashare_quant.data.tushare_client import TushareApiFactory, TushareClient, TushareClientConfig
@@ -150,6 +151,7 @@ class DataIngestionService:
     ) -> list[DownloadResult]:
         """Run full historical initialization for selected datasets."""
 
+        require_active_datasets(dataset_names)
         if any(get_dataset_spec(name).requires_bounded_init for name in dataset_names):
             if not start_date or not end_date:
                 raise DataValidationError(
@@ -194,6 +196,7 @@ class DataIngestionService:
     ) -> list[DownloadResult]:
         """Run incremental update from local coverage where possible."""
 
+        require_active_datasets(dataset_names)
         end = end_date or today_yyyymmdd()
         if dataset_names != ALL_DATASETS or source_code is not None:
             research_feeds.check_scope(dataset_names, source_code)
@@ -342,6 +345,7 @@ class DataIngestionService:
     ) -> list[DownloadResult]:
         """Download only missing trading dates detected from trade_cal coverage."""
 
+        require_active_datasets(dataset_names)
         end = end_date or today_yyyymmdd()
         results: list[DownloadResult] = []
         for name in dataset_names:
@@ -1159,6 +1163,7 @@ class DataIngestionService:
     def board_day(
         self, spec: DatasetSpec, day: str, *, directory: DataFrame | None = None
     ) -> DataFrame:
+        require_active_datasets((spec.name,))
         frame = fetch_board_day(
             self._get_client(),
             spec,

@@ -28,7 +28,7 @@ class FakeApi:
         self.calls += 1
         raise RuntimeError("必填参数, ts_code")
 
-    def dc_member(self, **_: object) -> pd.DataFrame:
+    def tdx_member(self, **_: object) -> pd.DataFrame:
         self.calls += 1
         raise RuntimeError("查询数据失败，offset不能大于100000, 请通过其他条件缩小查询范围。")
 
@@ -92,7 +92,7 @@ def test_tushare_client_does_not_retry_offset_ceiling() -> None:
     api = FakeApi()
     client = TushareClient(token="token", config=fast_config(), api=api)
     with pytest.raises(TushareParameterError, match="offset"):
-        client.query("dc_member", trade_date="20261225", limit=6000, offset=102000)
+        client.query("tdx_member", trade_date="20261225", limit=6000, offset=102000)
     assert api.calls == 1
     assert client.stats.retried == 0
 

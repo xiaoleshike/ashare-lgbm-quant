@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from ashare_quant.data.exceptions import DataValidationError, TushareNoDataError
+from ashare_quant.data.source_policy import require_active_datasets
 
 if TYPE_CHECKING:
     from ashare_quant.data.tushare_client import TushareClient
@@ -508,6 +509,7 @@ def fetch_observations(
     calendar: Mapping[str, bool] | None = None,
 ) -> pd.DataFrame:
     """One logical response version, including duplicate multiplicity, independent of page order."""
+    require_active_datasets((name,))
     check_scope((name,), code)
     check_window(name, day, day)
     queries = _requests(name, day, code)

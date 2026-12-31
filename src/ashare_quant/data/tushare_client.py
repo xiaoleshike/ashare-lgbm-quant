@@ -21,6 +21,7 @@ from ashare_quant.data.exceptions import (
     TushareRequestError,
     TushareTokenError,
 )
+from ashare_quant.data.source_policy import require_active_datasets
 
 LOGGER = logging.getLogger(__name__)
 type DataFrame = pd.DataFrame
@@ -127,6 +128,7 @@ class TushareClient:
         eligible for an endpoint. Other failures use exponential backoff.
         """
 
+        require_active_datasets((endpoint,))
         last_error: Exception | None = None
         for attempt in range(1, self._config.retry_attempts + 1):
             self.stats.total += 1

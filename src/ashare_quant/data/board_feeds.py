@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Protocol
 
 import pandas as pd
 
@@ -12,6 +13,7 @@ from ashare_quant.data.exceptions import (
     TushareNoDataError,
     TushareRequestError,
 )
+from ashare_quant.data.source_policy import require_active_datasets
 from ashare_quant.data.tushare_client import TushareClient
 
 MAX_PAGES = 256
@@ -25,6 +27,7 @@ BOARD_CODES = {
 # THS all-index bars also return 700-series variants. Keep their suffix
 # in the key; this is not evidence of membership in the concept directory.
 THS_DAILY_CODES = r"(?:[0-9]+|700[0-9]{3}[BR])\.TI"
+DC_RANKINGS = ("人气榜", "飙升榜")
 LIMIT_POOLS = {
     "limit_list_d": ("limit", ("U", "D", "Z")),
     # Provider spelling, not the similarly named limit_step endpoint.
@@ -96,8 +99,20 @@ class _PageBudgetError(DataValidationError):
     """All pages were valid and full, but a terminal request is out of bounds."""
 
 
+class RankingAnomalyError(DataValidationError):
+    """A terminal ranking response can be replayed, but never accepted as a day."""
+
+    def __init__(self, reason: str, observed: pd.DataFrame) -> None:
+        super().__init__(reason)
+        self.observed = observed
+
+
+class _PageClient(Protocol):
+    def query(self, endpoint: str, **params: object) -> pd.DataFrame: ...
+
+
 def _slice(
-    client: TushareClient, spec: DatasetSpec, day: str, page_size: int, **filters: str
+    client: _PageClient, spec: DatasetSpec, day: str, page_size: int, **filters: str
 ) -> pd.DataFrame:
     """The SDK discards has_more. Require a terminal page and disjoint keys."""
 
@@ -144,7 +159,7 @@ def _slice(
             if "request_hot_type" in frame:
                 raise DataValidationError("dc_hot reserved request column in response")
             if "data_type" in frame:
-                ranking = frame.data_type.isin(["人气榜", "飙升榜"])
+                ranking = frame.data_type.isin(DC_RANKINGS)
                 if (ranking & frame.data_type.ne(filters["hot_type"])).any():
                     raise DataValidationError(f"dc_hot unexpected ranking on {day}")
             frame = frame.assign(request_hot_type=filters["hot_type"])
@@ -163,7 +178,10 @@ def _slice(
         previous = len(seen)
         seen.update(keys.itertuples(index=False, name=None))
         if len(seen) != previous + len(frame):
-            raise DataValidationError(f"{spec.name} duplicate or overlapping keys on {day}")
+            reason = f"{spec.name} duplicate or overlapping keys on {day}"
+            if spec.name in {"ths_hot", "dc_hot"} and page == 0 and len(frame) < size:
+                raise RankingAnomalyError(reason, frame)
+            raise DataValidationError(reason)
         pages.append(frame)
         if len(frame) < size:
             break
@@ -316,7 +334,7 @@ def validate_board_slice(
             spec.name != "tdx_daily" and len(frame) != len(codes)
         ):
             raise DataValidationError(f"{spec.name}: inconsistent quotes on {day}")
-    if spec.name == "dc_hot" and set(frame.request_hot_type) != {"人气榜", "飙升榜"}:
+    if spec.name == "dc_hot" and set(frame.request_hot_type) != set(DC_RANKINGS):
         raise DataValidationError(f"incomplete dc_hot rankings on {day}")
     if spec.name in LIMIT_POOLS:
         column, pools = LIMIT_POOLS[spec.name]
@@ -334,6 +352,7 @@ def fetch_board_day(
 ) -> pd.DataFrame:
     """Fetch all pages and requested categories before exposing the day's rows."""
 
+    require_active_datasets((spec.name,))
     if spec.name.endswith("_member"):
         return _members(client, spec, day, page_size, directory)
     if spec.name in LIMIT_POOLS:
@@ -342,11 +361,11 @@ def fetch_board_day(
             for pool in LIMIT_POOLS[spec.name][1]
         ]
     elif spec.name == "dc_hot":
-        parts = [
-            _slice(client, spec, day, page_size, hot_type=kind) for kind in ("人气榜", "飙升榜")
-        ]
+        parts = [_slice(client, spec, day, page_size, hot_type=kind) for kind in DC_RANKINGS]
         if len({p.empty for p in parts}) > 1:
-            raise DataValidationError(f"incomplete dc_hot rankings on {day}")
+            raise RankingAnomalyError(
+                f"incomplete dc_hot rankings on {day}", next(p for p in parts if not p.empty)
+            )
     else:
         return _slice(client, spec, day, page_size)
     return pd.concat(parts, ignore_index=True)

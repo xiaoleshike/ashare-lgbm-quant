@@ -22,7 +22,7 @@ from ashare_quant.features.fundamentals import (
     build_fundamental_features,
 )
 from ashare_quant.features.market import build_market_features, open_trade_dates
-from ashare_quant.features.registry import FEATURE_REGISTRY, FeatureSpec
+from ashare_quant.features.registry import BLOCKED_FEATURE_SOURCES, FEATURE_REGISTRY, FeatureSpec
 from ashare_quant.features.storage import FeatureStore
 from ashare_quant.universe import UniverseStore
 from ashare_quant.utils.manifest import read_manifest
@@ -260,6 +260,8 @@ def build_feature_frame(
 ) -> DataFrame:
     """Build a stable feature matrix for an inclusive trade-date range."""
 
+    if blocked := BLOCKED_FEATURE_SOURCES.intersection(inputs):
+        raise DataValidationError(f"retired or research-only feature inputs: {sorted(blocked)}")
     universe = inputs["universe"]
     _require_universe_sessions(universe, inputs["trade_cal"], settings, start_date, end_date)
     market = build_market_features(

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from ashare_quant.data import research_feeds
+from ashare_quant.data.source_policy import RETIRED_DATASETS
 
 DatasetKind = Literal[
     "reference",
@@ -735,13 +736,11 @@ DEFAULT_DATASETS: tuple[str, ...] = (
     "stk_limit",
     "index_daily",
 )
-OPTIONAL_DATASETS: tuple[str, ...] = tuple(
-    name for name in DATASET_SPECS if name not in DEFAULT_DATASETS
-)
-for _dataset_name in OPTIONAL_DATASETS:
+# Keep the full schema registry for explicit offline reads, never for scheduling.
+ALL_DATASETS = tuple(name for name in DATASET_SPECS if name not in RETIRED_DATASETS)
+OPTIONAL_DATASETS = tuple(name for name in ALL_DATASETS if name not in DEFAULT_DATASETS)
+for _dataset_name in (*OPTIONAL_DATASETS, *RETIRED_DATASETS):
     DATASET_SPECS[_dataset_name] = replace(DATASET_SPECS[_dataset_name], optional=True)
-
-ALL_DATASETS: tuple[str, ...] = tuple(DATASET_SPECS)
 
 
 def get_dataset_spec(name: str) -> DatasetSpec:
